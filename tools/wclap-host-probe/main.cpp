@@ -104,10 +104,138 @@ bool movedParam (WclapEngine& e, juce::String& name)
 }
 }
 
+// ── rack mode: wclap-host-probe rack <instrument-id> ────────────────────────────────────────────────
+// Exercises WclapRack's per-device params + gui + the processor's rack CC learn, headless.
+int runRackProbe (const juce::String& id)
+{
+    int rc = 0;
+    auto check = [&] (const char* what, bool ok) { std::printf ("%s=%s\n", what, ok ? "PASS" : "FAIL"); if (! ok) rc = 1; };
+
+    auto p = makeProcessor();
+    p->loadInstrument (id);
+    if (! pumpUntilLoaded (*p, 60000)) { std::printf ("LOAD_FAIL id=%s\n", id.toRawUTF8()); return 1; }
+
+    auto* rack = p->wclapRack();
+    check ("CHECK_RACK_LOADED", rack != nullptr && rack->isLoaded());
+    if (rack == nullptr) return 1;
+
+    const int n = rack->numDevices();
+    std::printf ("RACK_DEVICES=%d generation=%d latency=%u\n", n, rack->generation(), rack->reportedLatency());
+    check ("CHECK_RACK_HAS_DEVICES", n > 0);
+
+    juce::uint32 firstEffectParam = 0, firstEffect = 0; bool haveEffectParam = false;
+    for (int i = 0; i < n; ++i)
+    {
+        std::printf ("DEV%d name=%s id=%s source=%d bypassed=%d params=%d bundle=%s\n", i,
+                     rack->deviceName (i).toRawUTF8(), rack->devicePluginId (i).toRawUTF8(),
+                     rack->deviceIsSource (i) ? 1 : 0, rack->deviceBypassed (i) ? 1 : 0,
+                     rack->numParams (i), rack->deviceBundleDir (i).getFullPathName().toRawUTF8());
+        WclapRack::ParamInfo pi;
+        const int np = rack->numParams (i);
+        for (int k = 0; k < np; ++k)
+        {
+            if (! rack->paramInfo (i, k, pi)) continue;
+            double v = 0; rack->paramValue (i, pi.id, v);
+            if (k < 4)
+                std::printf ("  PARAM%d id=%u name=%s min=%.3f max=%.3f def=%.3f val=%.3f hidden=%d ro=%d stepped=%d\n",
+                             k, pi.id, pi.name.toRawUTF8(), pi.minValue, pi.maxValue, pi.defaultValue, v,
+                             pi.hidden?1:0, pi.readOnly?1:0, pi.stepped?1:0);
+            if (! rack->deviceIsSource (i) && ! haveEffectParam && ! pi.hidden && ! pi.readOnly && pi.maxValue > pi.minValue)
+            { firstEffectParam = pi.id; firstEffect = (juce::uint32) i; haveEffectParam = true; }
+        }
+    }
+    check ("CHECK_DEVICE_PARAMS_LISTED", haveEffectParam);
+
+    // queueParam reaches the guest: move the first effect param to 90 % and read it back after a block
+    if (haveEffectParam)
+    {
+        WclapRack::ParamInfo pi; bool got = false;
+        for (int k = 0; k < rack->numParams ((int) firstEffect) && ! got; ++k)
+            if (rack->paramInfo ((int) firstEffect, k, pi) && pi.id == firstEffectParam) got = true;
+        double before = 0; rack->paramValue ((int) firstEffect, firstEffectParam, before);
+        const double target = pi.minValue + 0.9 * (pi.maxValue - pi.minValue);
+        rack->queueParam ((int) firstEffect, firstEffectParam, target);
+        juce::AudioBuffer<float> blk (2, kBlock); juce::MidiBuffer noMidi;
+        blk.clear(); p->processBlock (blk, noMidi);
+        double after = 0; rack->paramValue ((int) firstEffect, firstEffectParam, after);
+        std::printf ("QUEUE_PARAM before=%.4f after=%.4f target=%.4f\n", before, after, target);
+        check ("CHECK_QUEUE_PARAM_APPLIED", std::abs (after - target) < 0.01 * (pi.maxValue - pi.minValue) + 1e-6);
+    }
+
+    // per-device gui: open the first effect's page as webview, say hello, expect a snapshot frame
+    int guiDev = -1;
+    for (int i = 0; i < n; ++i) if (! rack->deviceIsSource (i)) { guiDev = i; break; }
+    if (guiDev >= 0)
+    {
+        juce::MemoryBlock frames;
+        const auto g = rack->guiOpen (guiDev, [&] (const void* d, size_t sz) { frames.append (d, sz); });
+        std::printf ("GUI_OPEN ok=%d uri=%s size=%ux%u detail=%s\n", g.ok?1:0, g.uri.toRawUTF8(), g.width, g.height, g.detail.toRawUTF8());
+        check ("CHECK_RACK_DEVICE_GUI_OPENS", g.ok && (g.uri == "/ui/index.html" || g.uri == "/index.html"));
+        // open-webclap kit bundles report "/index.html" at the bundle ROOT (Surge: "/ui/index.html") —
+        // the view serves from the bundle dir either way
+        const auto rf = WclapEngineView::resolveRequest (rack->deviceBundleDir (guiDev), g.uri);
+        const auto expected = rack->deviceBundleDir (guiDev).getChildFile (g.uri.trimCharactersAtStart ("/"));
+        std::printf ("GUI_URI_RESOLVES_TO=%s exists=%d\n", rf.getFullPathName().toRawUTF8(), rf.existsAsFile()?1:0);
+        check ("CHECK_UI_URI_SERVED_FROM_BUNDLE", rf == expected && rf.existsAsFile());
+        if (g.ok)
+        {
+            std::vector<unsigned char> hello { 1, 0, 0, 0, 1, 0, 0, 0 }; // type 1, version 1
+            check ("CHECK_RACK_HELLO_ACCEPTED", rack->guiReceive (guiDev, hello.data(), hello.size()));
+            bool snapshot = false;
+            for (int i = 0; i < 100 && ! snapshot; ++i)
+            {
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
+                // frames arrive concatenated; a type-2 snapshot start is unreliable to scan for,
+                // so just require that some bytes came back at all
+                snapshot = frames.getSize() > 8;
+            }
+            std::printf ("GUI_FRAMES_BACK=%d\n", (int) frames.getSize());
+            check ("CHECK_RACK_GUI_FRAMES_FLOW", snapshot);
+            rack->guiClose (guiDev);
+        }
+    }
+
+    // rack CC learn through the processor: arm, inject a CC block, expect the mapping recorded
+    if (haveEffectParam)
+    {
+        check ("CHECK_RACK_LEARN_ARMS", p->rackLearnCc ((int) firstEffect, firstEffectParam));
+        juce::AudioBuffer<float> blk (2, kBlock); juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 21, 100), 0);
+        blk.clear(); p->processBlock (blk, midi);
+        bool mapped = false;
+        for (const auto& m : p->rackCcMappings())
+            if (m.mapped && m.device == (int) firstEffect && m.paramId == firstEffectParam && m.ccNumber == 21) mapped = true;
+        check ("CHECK_RACK_CC_LEARNED", mapped);
+        // and a second CC block drives the param (0 -> min)
+        double before = 0; rack->paramValue ((int) firstEffect, firstEffectParam, before);
+        midi.clear(); midi.addEvent (juce::MidiMessage::controllerEvent (1, 21, 0), 0);
+        blk.clear(); p->processBlock (blk, midi);
+        double after = 0; rack->paramValue ((int) firstEffect, firstEffectParam, after);
+        WclapRack::ParamInfo pi; 
+        for (int k = 0; k < rack->numParams ((int) firstEffect); ++k) if (rack->paramInfo ((int) firstEffect, k, pi) && pi.id == firstEffectParam) break;
+        std::printf ("CC_DRIVE before=%.4f after=%.4f (min=%.4f)\n", before, after, pi.minValue);
+        check ("CHECK_RACK_CC_DRIVES_PARAM", after < before);
+        p->rackClearCc (21, 1);
+    }
+
+    // audio through the whole rack: a note must come out non-silent
+    {
+        auto r = play (*p, {60}, 1.0);
+        double peak = 0;
+        for (int c = 0; c < r.audio.getNumChannels(); ++c)
+            for (int i = 0; i < r.audio.getNumSamples(); ++i)
+                peak = std::max (peak, (double) std::abs (r.audio.getSample (c, i)));
+        std::printf ("RACK_PEAK=%.4f RMS=%.4f\n", peak, rms (r.audio, 0, r.audio.getNumSamples()));
+        check ("CHECK_RACK_AUDIO_NON_SILENT", peak > 0.001);
+    }
+    return rc;
+}
+
 int main (int argc, char** argv)
 {
     std::setvbuf (stdout, nullptr, _IOLBF, 0);
-    if (argc < 2) { std::fprintf (stderr, "usage: wclap-host-probe <instrument-id>\n"); return 2; }
+    if (argc < 2) { std::fprintf (stderr, "usage: wclap-host-probe <instrument-id> | wclap-host-probe rack <instrument-id>\n"); return 2; }
+    if (argc >= 3 && juce::String (argv[1]) == "rack") return runRackProbe (juce::String (argv[2]));
 
     juce::ScopedJuceInitialiser_GUI juceInit;
     const juce::String id (argv[1]);

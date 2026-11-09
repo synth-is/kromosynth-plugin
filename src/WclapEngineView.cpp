@@ -71,15 +71,19 @@ juce::String WclapEngineView::mimeFor (const juce::File& f)
 
 juce::File WclapEngineView::resolveRequest (const juce::File& bundleDir, const juce::String& rawPath)
 {
-    // Drop query and fragment, decode %xx (a factory preset name has spaces), then confine to <bundle>/ui/.
+    // Drop query and fragment, decode %xx (a factory preset name has spaces), then confine to the
+    // bundle dir itself with ".." blocked. The guest's start page is "/ui/index.html" for Surge XT
+    // but "/index.html" for open-webclap kit bundles (measured 2026-11-09: their index.html sits at
+    // the bundle ROOT with resource/ beside it), so paths resolve from the bundle root; "ui/…"
+    // paths keep working unchanged.
     auto path = rawPath.upToFirstOccurrenceOf ("?", false, false).upToFirstOccurrenceOf ("#", false, false);
     path = juce::URL::removeEscapeChars (path);
     while (path.startsWithChar ('/')) path = path.substring (1);
-    if (path.isEmpty()) path = "ui/index.html";
+    if (path.isEmpty()) path = "index.html";
+    if (path.contains ("..")) return {};
 
-    const auto uiRoot = bundleDir.getChildFile ("ui");
     const auto f = bundleDir.getChildFile (path);
-    if (path.contains ("..") || ! f.isAChildOf (uiRoot) || f.isDirectory()) return {};
+    if (! f.isAChildOf (bundleDir) || f.isDirectory()) return {};
     return f;
 }
 
