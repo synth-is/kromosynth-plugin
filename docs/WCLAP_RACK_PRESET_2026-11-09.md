@@ -111,3 +111,15 @@ its lines once.
   rackParams, rackSetParam, rackCcMappings, rackLearnCc, rackClearCc.
 
 Build verified with KROMOSYNTH_WCLAP_HOST=ON scripts/build.sh (verify-nocopy, 0 errors).
+
+## Device bypass toggle + shell fixes (2026-11-09, latest)
+
+- Each device line has an on/off toggle (same as the Strudel rack viz panel): native
+  `rackSetDeviceOn` -> `WclapRack::setDeviceBypassed` (process() skips bypassed devices,
+  latency sum recomputed). The flag is written into the saved rack document by saveState
+  (`on` in rack.json), so a bypassed device stays bypassed across preset/session reload.
+- Fixed: clicking a device line bubbled to the row's load() and the reload bumped the rack
+  generation, closing the just-opened overlay (the "blink") — the line now stopPropagation()s.
+- Fixed: the devices toggle showed mojibake — literal ▸/▾ in the C++-served page; now \u25b8/\u25be
+  escapes like the rest of the page.
+- Probe: CHECK_RACK_BYPASS_SET/CLEAR added; `wclap-host-probe rack my-rack` is 14/14 PASS.

@@ -699,8 +699,42 @@ bool WclapRack::saveState (juce::MemoryBlock& dest)
         o->setProperty ("state", juce::Base64::toBase64 (st.getData(), st.getSize()));
         devs.add (juce::var (o));
     }
+    // The saved rack document carries the CURRENT bypass flags, so a toggled device stays
+    // bypassed when the preset/session is reloaded.
+    juce::var rackOut = impl_->rackJson.isVoid() ? juce::var (new juce::DynamicObject()) : impl_->rackJson;
+    if (rackOut.isObject() && ! impl_->devices.empty())
+    {
+        auto copy = juce::JSON::parse (juce::JSON::toString (rackOut)); // deep copy
+        const size_t off = impl_->hasSource ? 1 : 0; // devices[] in the doc excludes the source
+        auto withOnFlag = [] (const juce::var& obj, bool on) // juce::var chained []= does not compile; copy the object
+        {
+            auto* out = new juce::DynamicObject();
+            if (auto* o = obj.getDynamicObject())
+                for (const auto& p : o->getProperties())
+                    out->setProperty (p.name, p.value);
+            out->setProperty ("on", on);
+            return juce::var (out);
+        };
+        if (auto* rootObj = copy.getDynamicObject())
+            for (size_t i = 0; i < impl_->devices.size(); ++i)
+            {
+                const bool on = ! impl_->devices[i].bypassed;
+                if (impl_->devices[i].isSource)
+                {
+                    if (copy["source"].isObject())
+                        rootObj->setProperty ("source", withOnFlag (copy["source"], on));
+                }
+                else if (auto* devs = copy["devices"].getArray())
+                {
+                    const size_t arr = i - off;
+                    if (arr < (size_t) devs->size() && (*devs)[(int) arr].isObject())
+                        devs->set ((int) arr, withOnFlag ((*devs)[(int) arr], on));
+                }
+            }
+        rackOut = copy;
+    }
     juce::DynamicObject* root = new juce::DynamicObject();
-    root->setProperty ("rack", impl_->rackJson.isVoid() ? juce::var (new juce::DynamicObject()) : impl_->rackJson);
+    root->setProperty ("rack", rackOut);
     root->setProperty ("devices", devs);
     const auto json = juce::JSON::toString (juce::var (root));
     dest.reset();
@@ -759,6 +793,20 @@ bool WclapRack::deviceIsSource (int index) const
 bool WclapRack::deviceBypassed (int index) const
 {
     return (index >= 0 && (size_t) index < deviceBypassed_.size()) && deviceBypassed_[(size_t) index];
+}
+
+void WclapRack::setDeviceBypassed (int index, bool bypassed)
+{
+    const juce::ScopedLock sl (impl_->lock);
+    if (! loaded_ || index < 0 || (size_t) index >= impl_->devices.size()) return;
+    auto& d = impl_->devices[(size_t) index];
+    if (d.bypassed == bypassed) return;
+    d.bypassed = bypassed;
+    deviceBypassed_[(size_t) index] = bypassed;
+    latencySum_ = 0;
+    for (const auto& dd : impl_->devices)
+        if (! dd.bypassed)
+            latencySum_ += dd.latency;
 }
 
 // ── per-device parameters ────────────────────────────────────────────────────────────────────────────

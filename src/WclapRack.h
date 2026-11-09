@@ -71,6 +71,9 @@ public:
     juce::File deviceBundleDir (int index) const;      ///< bundles/<key>/ — the device view serves its ui/ from here
     bool deviceIsSource (int index) const;
     bool deviceBypassed (int index) const;
+    /** Runtime bypass toggle (the shell's device-line on/off). Message thread. process() skips
+        bypassed devices; the change is written into the saved rack document by saveState. */
+    void setDeviceBypassed (int index, bool bypassed);
 
     /** Sum of clap.latency over active devices (the source counts when it has audio output). */
     uint32_t reportedLatency() const noexcept { return latencySum_; }

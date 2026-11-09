@@ -1523,7 +1523,7 @@ function render () {
     if (e.kind === 'wclap-rack') {
       devBtn = document.createElement('button');
       devBtn.className = 'devbtn';
-      devBtn.textContent = '▸ devices';
+      devBtn.textContent = '\u25b8 devices';
       devBtn.title = 'Show the plugins in this rack';
       devBtn.addEventListener('click', function (ev) {
         ev.stopPropagation();
@@ -1694,7 +1694,7 @@ async function toggleDevices (e, row, btn, existing, setExisting) {
   if (existing) {
     existing.remove();
     setExisting(null);
-    btn.textContent = '▸ devices';
+    btn.textContent = '\u25b8 devices';
     return;
   }
   const wrap = document.createElement('div');
@@ -1702,7 +1702,7 @@ async function toggleDevices (e, row, btn, existing, setExisting) {
   wrap.textContent = 'loading…';
   row.appendChild(wrap);
   setExisting(wrap);
-  btn.textContent = '▾ devices';
+  btn.textContent = '\u25be devices';
   try {
     const devices = await call('rackDevices');
     const openIdx = await call('rackDeviceOpen');
@@ -1750,6 +1750,30 @@ function deviceLine (d, openIdx) {
   ui.addEventListener('click', function (ev) { ev.stopPropagation(); openDevice(d.index); });
   line.appendChild(ui);
 
+  // on/off (bypass) toggle, same as the Strudel rack viz panel — persisted into the saved rack doc
+  const off = document.createElement('button');
+  off.className = 'mini';
+  off.textContent = d.bypassed ? 'off' : 'on';
+  off.title = d.bypassed ? 'Enable this device' : 'Bypass this device';
+  if (d.bypassed) off.style.opacity = '0.55';
+  off.addEventListener('click', async function (ev) {
+    ev.stopPropagation();
+    const on = d.bypassed;
+    await call('rackSetDeviceOn', d.index, on).catch(function () {});
+    d.bypassed = !on;
+    off.textContent = on ? 'on' : 'off';
+    off.style.opacity = on ? '1' : '0.55';
+    const badge = line.querySelector('.badge.off');
+    if (on && !badge) {
+      const b = document.createElement('span');
+      b.className = 'badge off';
+      b.textContent = 'off';
+      line.insertBefore(b, line.children[1]);
+    } else if (!on && badge) badge.remove();
+    setStatus((on ? 'Enabled ' : 'Bypassed ') + d.name);
+  });
+  line.appendChild(off);
+
   const paramsBtn = document.createElement('button');
   paramsBtn.className = 'mini';
   paramsBtn.textContent = 'params';
@@ -1775,7 +1799,7 @@ function deviceLine (d, openIdx) {
   });
   line.appendChild(paramsBtn);
 
-  line.addEventListener('click', function () { openDevice(d.index); });
+  line.addEventListener('click', function (ev) { ev.stopPropagation(); openDevice(d.index); });
   return line;
 }
 

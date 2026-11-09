@@ -218,6 +218,15 @@ int runRackProbe (const juce::String& id)
         p->rackClearCc (21, 1);
     }
 
+    // runtime bypass: toggle device 2 off/on, flag must follow and audio must still flow
+    if (n > 2)
+    {
+        rack->setDeviceBypassed (2, true);
+        check ("CHECK_RACK_BYPASS_SET", rack->deviceBypassed (2));
+        rack->setDeviceBypassed (2, false);
+        check ("CHECK_RACK_BYPASS_CLEAR", ! rack->deviceBypassed (2));
+    }
+
     // audio through the whole rack: a note must come out non-silent
     {
         auto r = play (*p, {60}, 1.0);

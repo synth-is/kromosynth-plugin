@@ -949,6 +949,19 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
                 ok = proc_.rackClearCc ((int) args[0], (int) args[1]);
             done (juce::var (ok));
         })
+        .withNativeFunction ("rackSetDeviceOn",
+                             [this] (const juce::Array<juce::var>& args,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            // args: device index, on (bool). Runtime bypass; persisted into the saved rack doc.
+            bool ok = false;
+            if (auto* rack = proc_.wclapRack(); rack != nullptr && args.size() >= 2 && args[0].isInt())
+            {
+                rack->setDeviceBypassed ((int) args[0], ! (bool) args[1]);
+                ok = true;
+            }
+            done (juce::var (ok));
+        })
        #endif
         .withNativeFunction ("logFromShell",
                              [this] (const juce::Array<juce::var>& args,
