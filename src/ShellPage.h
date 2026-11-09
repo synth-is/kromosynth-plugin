@@ -1764,12 +1764,13 @@ function deviceLine (d, openIdx) {
     off.textContent = on ? 'on' : 'off';
     off.style.opacity = on ? '1' : '0.55';
     const badge = line.querySelector('.badge.off');
-    if (on && !badge) {
+    if (!on && !badge) {
+      // turning OFF: add the badge
       const b = document.createElement('span');
       b.className = 'badge off';
       b.textContent = 'off';
       line.insertBefore(b, line.children[1]);
-    } else if (!on && badge) badge.remove();
+    } else if (on && badge) badge.remove();
     setStatus((on ? 'Enabled ' : 'Bypassed ') + d.name);
   });
   line.appendChild(off);
