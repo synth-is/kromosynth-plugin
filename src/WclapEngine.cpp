@@ -27,8 +27,9 @@ namespace
 // first, deinit on the last (which also joins the epoch thread before a host can unload this dylib).
 std::mutex gBridgeMutex;
 int gBridgeUsers = 0;
+} // namespace
 
-bool bridgeAcquire (juce::String& why)
+bool wclapBridgeAcquire (juce::String& why)
 {
     std::lock_guard<std::mutex> lock (gBridgeMutex);
 
@@ -42,13 +43,16 @@ bool bridgeAcquire (juce::String& why)
     return true;
 }
 
-void bridgeRelease()
+void wclapBridgeRelease()
 {
     std::lock_guard<std::mutex> lock (gBridgeMutex);
 
     if (--gBridgeUsers == 0)
         wclap_global_deinit();
 }
+
+namespace
+{
 
 
 struct Mem
@@ -196,7 +200,7 @@ struct WclapEngine::Impl
         if (nativeEntry != nullptr) { nativeEntry->deinit(); nativeEntry = nullptr; }
         if (dl != nullptr) { dlclose (dl); dl = nullptr; }
        #endif
-        if (bridgeHeld) { bridgeRelease(); bridgeHeld = false; }
+        if (bridgeHeld) { wclapBridgeRelease(); bridgeHeld = false; }
     }
 
     // Runs `frames` frames of silence-in-events through the plugin, output discarded.
@@ -324,7 +328,7 @@ WclapEngine::LoadResult WclapEngine::load (const juce::File& wclapDir, const juc
     else
    #endif
     {
-    if (! bridgeAcquire (r.detail)) return r;
+    if (! wclapBridgeAcquire (r.detail)) return r;
     s.bridgeHeld = true;
 
     s.module = wclap_open_with_dirs (wclapDir.getFullPathName().toRawUTF8(),

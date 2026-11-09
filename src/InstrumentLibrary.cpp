@@ -457,6 +457,11 @@ InstrumentLibrary::Resolved InstrumentLibrary::resolve (const juce::String& id) 
     const auto folder = root().getChildFile (id);
 
    #if KROMOSYNTH_HAS_WCLAP
+    // A wclap-rack bundle directory (rack.json + MANIFEST.json + bundles/) is its own instrument
+    // kind: the whole rack is one preset of the plugin.
+    if (folder.getChildFile ("rack.json").existsAsFile() && folder.getChildFile ("MANIFEST.json").existsAsFile())
+        return { Kind::wclapRack, folder, {} };
+
     // The pure routing function decides, from the file list alone, so that this and its test
     // (tools/wclap-probe/routing_test.cpp) cannot disagree about which substrate an entry is.
     // A hosted guest wins over a bare Faust or SFZ file (an sfz preview may ship beside it).

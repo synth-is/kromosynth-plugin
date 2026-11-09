@@ -64,6 +64,11 @@ done
 # deliberately.
 FAUST="${KROMOSYNTH_BUILD_FAUST:-ON}"
 
+# The WCLAP host (wclap-bridge + WclapEngine/WclapRack) is OFF by default so the shipping
+# build is unchanged; KROMOSYNTH_WCLAP_HOST=ON in the environment turns it on (the spike
+# used the raw -D flag — see docs/PLUGIN_WCLAP_HOST_SPIKE.md).
+WCLAP="${KROMOSYNTH_WCLAP_HOST:-OFF}"
+
 AU_DEST="$HOME/Library/Audio/Plug-Ins/Components/Synth.is.component"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
@@ -120,6 +125,7 @@ cmake -S . -B "$BUILD_DIR" -G "Unix Makefiles" \
       -DKROMOSYNTH_BUILD_FAUST="$FAUST" \
       -DKROMOSYNTH_COPY_AFTER_BUILD="$COPY" \
       -DKROMOSYNTH_SIGN_IDENTITY="$IDENTITY" \
+      -DSYNTHIS_WCLAP_HOST="$WCLAP" \
       >/dev/null
 
 echo "Building AU, VST3 and Standalone with $JOBS jobs..."

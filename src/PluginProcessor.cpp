@@ -685,6 +685,7 @@ static const juce::Identifier kStateMacro ("macro");
 static const juce::Identifier kStateMacroLabel ("label");
 static const juce::Identifier kStateMacroValue ("value");
 static const juce::Identifier kStateWclap ("wclapState");
+static const juce::Identifier kStateWclapRack ("wclapRackState");
 static const juce::Identifier kStateCcMappings ("ccMappings");
 static const juce::Identifier kStateCcMapping ("ccMapping");
 static const juce::Identifier kStateCcTarget ("target");
@@ -773,6 +774,13 @@ void KromosynthAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
         if (wclap_->saveState (clapState))
             tree.setProperty (kStateWclap, clapState, nullptr);
     }
+    if (active_ == Active::wclapRack && wclapRack_ != nullptr && current_.ok)
+    {
+        // a rack bundle preset: the rack document plus every device's clap.state
+        juce::MemoryBlock rackState;
+        if (wclapRack_->saveState (rackState))
+            tree.setProperty (kStateWclapRack, rackState, nullptr);
+    }
    #endif
 
     juce::MemoryOutputStream out (dest, false);
@@ -818,6 +826,9 @@ void KromosynthAudioProcessor::setStateInformation (const void* data, int size)
         pendingWclapState_.reset();
         if (const auto* mb = tree.getProperty (kStateWclap).getBinaryData())
             pendingWclapState_ = *mb;
+        pendingWclapRackState_.reset();
+        if (const auto* mb = tree.getProperty (kStateWclapRack).getBinaryData())
+            pendingWclapRackState_ = *mb;
        #endif
     }
 
@@ -931,6 +942,7 @@ bool KromosynthAudioProcessor::removeInstrument (const juce::String& id)
 
        #if KROMOSYNTH_HAS_WCLAP
         if (wclap_ != nullptr) wclap_->unload();
+        if (wclapRack_ != nullptr) wclapRack_->unload();
        #endif
 
         active_ = Active::none;
@@ -1371,6 +1383,53 @@ KromosynthAudioProcessor::loadInstrument (const juce::String& id)
     }
 
    #if KROMOSYNTH_HAS_WCLAP
+    if (resolved.kind == InstrumentLibrary::Kind::wclapRack)
+    {
+        if (wclapRate_ <= 0.0)
+        {
+            outcome.detail = "plugin not activated by the host yet";
+            logEvent ("instrument_load_deferred id=" + id);
+            return outcome;
+        }
+
+        suspendProcessing (true);
+
+        if (wclapRack_ == nullptr)
+            wclapRack_ = std::make_unique<WclapRack>();
+
+        const auto dataDir = InstrumentLibrary::containerRoot().getChildFile ("wclap-rack-data")
+                                                               .getChildFile (id);
+        const auto r = wclapRack_->load (resolved.primary, dataDir, wclapRate_, wclapBlock_);
+
+        if (r.ok)
+        {
+            active_ = Active::wclapRack;
+            clearMacros();
+
+            juce::MemoryBlock saved;
+            {
+                const juce::ScopedLock sl (pendingLock_);
+                saved = pendingWclapRackState_;
+                pendingWclapRackState_.reset();
+            }
+            if (saved.getSize() > 0 && ! wclapRack_->loadState (saved.getData(), saved.getSize()))
+                logEvent ("wclap_rack_state_load_failed id=" + id);
+        }
+        else if (active_ == Active::wclapRack)
+            active_ = Active::none;
+
+        suspendProcessing (false);
+
+        outcome.ok = r.ok;
+        outcome.detail = r.detail;
+        outcome.tailSeconds = 2.0;
+        logEvent ("instrument_load id=" + id + " kind=wclap-rack ok=" + juce::String (r.ok ? 1 : 0)
+                  + " devices=" + juce::String (r.numDevices) + " ms=" + juce::String (r.loadMs, 1));
+        if (r.ok)
+            current_ = outcome;
+        return outcome;
+    }
+
     if (resolved.kind == InstrumentLibrary::Kind::wclap)
     {
         if (wclapRate_ <= 0.0)
@@ -1437,7 +1496,7 @@ KromosynthAudioProcessor::loadInstrument (const juce::String& id)
     {
         suspendProcessing (true);
         wclap_->unload();
-        if (active_ == Active::wclap) active_ = Active::none;
+        if (active_ == Active::wclap || active_ == Active::wclapRack) active_ = Active::none;
         suspendProcessing (false);
     }
    #endif
@@ -1838,7 +1897,7 @@ void KromosynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerB
     if (wclapChanged && wclap_ != nullptr && wclap_->isLoaded() && ! wclap_->reactivate (sampleRate, samplesPerBlock))
     {
         logEvent ("wclap_reactivate_failed");
-        if (active_ == Active::wclap) active_ = Active::none;
+        if (active_ == Active::wclap || active_ == Active::wclapRack) active_ = Active::none;
     }
     suspendProcessing (false);
    #endif
@@ -3386,6 +3445,13 @@ void KromosynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         // trimmed to a ceiling. A hosted guest already plays at its own designed level, so Output is
         // applied RELATIVE to its default: untouched = unity, and the control still moves it.
         wclap_->process (buffer, midiMessages);
+        buffer.applyGain (juce::Decibels::decibelsToGain (levelDb - kOutputDefaultDb, -36.0f));
+        return;
+    }
+    if (active_ == Active::wclapRack && wclapRack_ != nullptr)
+    {
+        // a whole rack bundle: source instrument (if any) + serial effect chain, as one preset
+        wclapRack_->process (buffer, midiMessages);
         buffer.applyGain (juce::Decibels::decibelsToGain (levelDb - kOutputDefaultDb, -36.0f));
         return;
     }

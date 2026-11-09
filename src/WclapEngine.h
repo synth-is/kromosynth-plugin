@@ -27,6 +27,11 @@
 #include <functional>
 #include <memory>
 
+// The bridge's process-wide state (wclap_global_init/deinit refcount) is shared by every
+// WCLAP-hosting engine (WclapEngine, WclapRack): init on first acquire, deinit on last release.
+bool wclapBridgeAcquire (juce::String& why);
+void wclapBridgeRelease();
+
 class WclapEngine
 {
 public:

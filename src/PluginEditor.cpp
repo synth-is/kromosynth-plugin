@@ -638,6 +638,7 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
                 // a disservice.
                 o->setProperty ("kind", e.kind == InstrumentLibrary::Kind::faust ? "faust"
                                       : e.kind == InstrumentLibrary::Kind::wclap ? "wclap"
+                                      : e.kind == InstrumentLibrary::Kind::wclapRack ? "wclap-rack"
                                                                                  : "sampler");
                 // Region count would mean loading every SFZ on every list, so
                 // it is reported as 0 here and filled in on load. Stated

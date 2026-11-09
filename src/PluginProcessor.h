@@ -42,6 +42,7 @@ class SamplerEngine;
 
 #if KROMOSYNTH_HAS_WCLAP
 #include "WclapEngine.h"
+#include "WclapRack.h"
 #endif
 #endif
 
@@ -457,12 +458,14 @@ private:
     // the others. wclapRate_/wclapBlock_ are what prepareToPlay last said; a change re-activates the
     // guest with its own clap.state carried over (WclapEngine::reactivate).
     std::unique_ptr<WclapEngine> wclap_;
+    std::unique_ptr<WclapRack> wclapRack_;
     double wclapRate_ = 0.0;
     int wclapBlock_ = 0;
 
     // A clap.state read from the session, waiting for the instrument that owns it to be loaded.
     // Guarded by pendingLock_ like pendingInstrumentId_.
     juce::MemoryBlock pendingWclapState_;
+    juce::MemoryBlock pendingWclapRackState_;
    #endif
 
     // What the artefact SAYS about itself, read from synthis.json at load.
@@ -964,7 +967,7 @@ private:
    #if KROMOSYNTH_HAS_SAMPLER || KROMOSYNTH_HAS_FAUST
     // Which engine processBlock should call. Message-thread writes happen only
     // inside the suspend window; see prepareToPlay.
-    enum class Active { none, sampler, faust, wclap };
+    enum class Active { none, sampler, faust, wclap, wclapRack };
     Active active_ = Active::none;
 
     InstrumentLibrary library_;

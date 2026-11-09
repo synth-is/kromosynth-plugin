@@ -1,0 +1,88 @@
+# Rack bundles as plugin presets (WclapRack, synthis-et4 follow-up)
+
+2026-11-09, laptop session. A wclap-rack bundle (see `~/Developer/apps/WCLAP/wclap-rack/SPEC.md`)
+can now be one engine of the Synth.is plugin, so a whole rack — optional source instrument plus a
+serial chain of WCLAP effects — loads as a single instrument and its state rides in the plugin's
+session like any other preset.
+
+## Layout on disk
+
+An instrument library entry whose folder is an **extracted** rack bundle:
+
+```
+<id>/rack.json                 the wclap-rack document (source + devices)
+<id>/MANIFEST.json             { key: { path, sha256 of module.wasm } }
+<id>/bundles/<key>/module.wasm extracted WCLAP bundle dirs (+ ui/, LICENSE, …)
+```
+
+`InstrumentLibrary::resolve` returns `Kind::wclapRack` for such a folder (checked before the
+`instrument.wclap` probe). MANIFEST sha256 of each `bundles/<key>/module.wasm` is verified before
+opening (vendored SHA-256 in WclapRack.cpp — juce_cryptography is deliberately not linked, see
+`hashFile` in PluginProcessor.cpp); a mismatch fails the load.
+
+## Code
+
+- `src/WclapRack.{h,cpp}` — the engine, behind `-DSYNTHIS_WCLAP_HOST=ON`. One `wclap_open_with_dirs` per
+  bundle (cached by key), one `clap_plugin` per device (source first when present), activate +
+  param flush from rack.json + the Six Sines settle block, all mirroring WclapEngine.cpp.
+  `process()` runs the source from MIDI events (no audio inputs) then each non-bypassed device
+  serially into scratch buffers; try-locked like WclapEngine (silence rather than wait behind a
+  state save). Realtime semantics per spec: no frames dropped; `reportedLatency()` sums the active
+  devices' `clap.latency` for the host to compensate.
+  `saveState`/`loadState` = JSON `{ rack: <rack.json>, devices: [{ index, state: base64 }] }` —
+  that blob is the preset.
+- `src/PluginProcessor.{h,cpp}` — `Active::wclapRack`, `wclapRack_`, `kStateWclapRack` /
+  `pendingWclapRackState_`, load branch (mirrors the wclap branch, data dir `wclap-rack-data/<id>`),
+  process dispatch, unload paths.
+- `src/CMakeLists.txt` — sources added under `SYNTHIS_WCLAP_HOST`.
+
+## Verification tonight
+
+- `WclapRack.cpp` and `InstrumentLibrary.cpp` pass `clang++ -fsyntax-only` against the vendored
+  JUCE + clap + wclap-bridge headers (0 errors). The vendored SHA-256 matches the `abc`/empty
+  vectors. `PluginProcessor.cpp` shows 0 rack-related errors under the same ad-hoc flags (the 10
+  remaining errors are pre-existing KROMOSYNTH_* macro mismatches from the ad-hoc defines, in
+  untouched code — the real gate is the CMake build with generated AppConfig, not done tonight).
+- Full plugin build + a headless render-vs-JS-fingerprint comparison (wclap-probe style) is the
+  remaining proof step — needs the bridge built on this machine (Studio has it).
+
+## Not done yet
+
+- Editor UI for racks (per-device panels in WclapEngineView's style) — the audio/preset path is
+  complete; the UI is presentation only.
+- The burst-side exporter that turns a qvq rack genome into a rack bundle directory (the "save from
+  Synth.is" hop), and openDAW-side import (schema mapping is in wclap-rack SPEC.md §6).
+- Companion piece shipped in the same session: `@kromosynth/strudel-rack`
+  (kromosynth-composing/packages/strudel-rack) — loads a rack bundle in Strudel as
+  `note("c3").s("wclap-rack").rack("<bundle.tar.gz>")`, verified live in Chrome.
+
+## Field report 2026-11-09 (Standalone app): two bugs found and fixed
+
+- "sampled" label: the shell page mapped every non-faust kind to "sampled"
+  (PluginEditor.cpp kind mapping lacked wclapRack; ShellPage.h label too). Now: wclap-rack -> "rack".
+- "wclap_open_with_dirs failed": WclapRack never called wclap_global_init — the bridge's
+  process-wide Wasmtime engine was only initialised by WclapEngine, so opening a rack without a
+  prior single-WCLAP engine failed (\ bridge prints "WASM engine not configured"). Fixed by
+  sharing the refcount: wclapBridgeAcquire/Release now live at global scope in WclapEngine.cpp,
+  declared in WclapEngine.h, used by WclapRack too. Also: the bridge preopens the WASI
+  presets/cache/var dirs, so they are createDirectory()-ed before wclap_open_with_dirs.
+  Reproduced and verified headlessly against build/stage1's libkromosynth_wclap_bridge.a +
+  libwasmtime.a: without global_init the open returns null; with it, handle + factory resolve.
+
+## Field report 2026-11-09 (cont.): audio-thread EXC_BAD_ACCESS in the bridge buffer copy
+
+lldb bt: audio IOThread -> WclapRack::process -> bridge pluginProcess -> memmove from ~0x200.
+Root causes fixed in WclapRack.cpp:
+
+- renderSilence() issued ONE process() of kSettleFrames=512 regardless of the block size the
+  plugin was activated with (wclapBlock_ = the host block, can be < 512) — plugins sized their
+  internals for maxBlock and overflowed them at settle -> the heap corruption seen in the first
+  crash report. Now chunked at maxBlock (renderSilenceChunk), as WclapEngine::renderBlocks does.
+- process() released the lock immediately after tryEnter (ScopedUnlock) and then ran unlocked —
+  a concurrent load/unload on the message thread could destroy plugins mid-process. Now
+  ScopedTryLock holds the lock for the whole call (silence if busy), same discipline as WclapEngine.
+- runDevice now sizes the channel-pointer arrays from each device's clap.audio-ports channel
+  counts (read at create) instead of hardcoding 2, and keeps the input array alive for the call.
+
+Headless probe (bridge libs from build/stage1) runs the identical sequence clean under
+MallocScribble, incl. source with audio_inputs_count=0.

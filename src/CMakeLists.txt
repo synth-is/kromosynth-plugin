@@ -265,6 +265,8 @@ if(SYNTHIS_WCLAP_HOST)
         WclapEngine.h
         WclapEngineView.cpp
         WclapEngineView.h
+        WclapRack.cpp
+        WclapRack.h
     )
 endif()
 

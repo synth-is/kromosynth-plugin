@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Björn Þór Jónsson
+// WclapRack — see WclapRack.h. The bridge calls mirror WclapEngine.cpp's Impl (one clap_host_t per
+// device, host_data finds the device; settle block after activate/load per the Six Sines finding).
+
+#if KROMOSYNTH_HAS_WCLAP
+
+#include "WclapRack.h"
+#include "WclapEngine.h" // wclapBridgeAcquire/Release (shared bridge init)
+
+#include <clap/clap.h>
+#include "wclap-bridge.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <map>
+
+// Compact SHA-256 (public-domain-style implementation) for MANIFEST verification. The plugin
+// deliberately does not link juce_cryptography just for hashing (see hashFile in
+// PluginProcessor.cpp), but a rack MANIFEST sha256 is a licence-provenance check, so it gets a
+// real digest. Verified against the "abc" vector in tools/wclap-probe.
+namespace sha256mini
+{
+struct Ctx { std::array<uint32_t, 8> h; std::array<uint8_t, 64> buf; size_t buflen = 0; uint64_t total = 0; };
+inline uint32_t rotr (uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+inline void block (Ctx& c, const uint8_t* p)
+{
+    static const uint32_t k[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i)
+        w[i] = (uint32_t) p[i*4] << 24 | (uint32_t) p[i*4+1] << 16 | (uint32_t) p[i*4+2] << 8 | p[i*4+3];
+    for (int i = 16; i < 64; ++i)
+    {
+        const uint32_t s0 = rotr (w[i-15], 7) ^ rotr (w[i-15], 18) ^ (w[i-15] >> 3);
+        const uint32_t s1 = rotr (w[i-2], 17) ^ rotr (w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a = c.h[0], b = c.h[1], cc = c.h[2], d = c.h[3], e = c.h[4], f = c.h[5], g = c.h[6], hh = c.h[7];
+    for (int i = 0; i < 64; ++i)
+    {
+        const uint32_t S1 = rotr (e, 6) ^ rotr (e, 11) ^ rotr (e, 25);
+        const uint32_t ch = (e & f) ^ (~e & g);
+        const uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+        const uint32_t S0 = rotr (a, 2) ^ rotr (a, 13) ^ rotr (a, 22);
+        const uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+        const uint32_t t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1; d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c.h[0] += a; c.h[1] += b; c.h[2] += cc; c.h[3] += d; c.h[4] += e; c.h[5] += f; c.h[6] += g; c.h[7] += hh;
+}
+inline void init (Ctx& c)
+{
+    c.h = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+}
+inline void update (Ctx& c, const uint8_t* p, size_t n)
+{
+    c.total += n;
+    while (n > 0)
+    {
+        const size_t take = std::min (n, 64 - c.buflen);
+        std::memcpy (c.buf.data() + c.buflen, p, take);
+        c.buflen += take; p += take; n -= take;
+        if (c.buflen == 64) { block (c, c.buf.data()); c.buflen = 0; }
+    }
+}
+inline std::array<uint8_t, 32> finish (Ctx& c)
+{
+    const uint64_t bits = c.total * 8;
+    const uint8_t pad = 0x80;
+    update (c, &pad, 1);
+    const uint8_t zero = 0;
+    while (c.buflen != 56) update (c, &zero, 1);
+    uint8_t len[8];
+    for (int i = 0; i < 8; ++i) len[i] = (uint8_t) (bits >> (56 - i * 8));
+    update (c, len, 8);
+    std::array<uint8_t, 32> out;
+    for (int i = 0; i < 8; ++i)
+        for (int j = 0; j < 4; ++j) out[i*4+j] = (uint8_t) (c.h[i] >> (24 - j * 8));
+    return out;
+}
+inline std::string hex (const void* data, size_t size)
+{
+    Ctx c; init (c); update (c, (const uint8_t*) data, size);
+    const auto d = finish (c);
+    static const char* h = "0123456789abcdef";
+    std::string out;
+    for (const auto b : d) { out += h[b >> 4]; out += h[b & 15]; }
+    return out;
+}
+} // namespace sha256mini
+
+namespace
+{
+constexpr int kSettleFrames = 512; // as WclapEngine
+
+struct Mem { juce::MemoryBlock* out = nullptr; const char* in = nullptr; size_t size = 0, rd = 0; };
+
+struct Device
+{
+    void* module = nullptr;                 // wclap_open handle (one per bundle, shared via cache)
+    const clap_plugin_t* plugin = nullptr;
+    const clap_plugin_params_t* params = nullptr;
+    const clap_plugin_state_t* state = nullptr;
+    const clap_plugin_latency_t* latencyExt = nullptr;
+
+    juce::String bundleKey, pluginId, name;
+    bool isSource = false, bypassed = false;
+    uint32_t latency = 0;
+    uint32_t inChannels = 2, outChannels = 2; // from clap.audio-ports at create
+
+    // event scratch for process() (typed storage; header pointers are derived per call)
+    std::vector<float const*> inChStorage; // keeps the input channel-pointer array alive during process()
+    std::vector<clap_event_note_t> noteEvents;
+    std::vector<clap_event_midi_t> midiEvents;
+    juce::AudioBuffer<float> scratch { 2, 0 };
+    juce::int64 steady = 0;
+};
+
+struct Host
+{
+    clap_host_t host;
+    Host (Device* d)
+    {
+        host.clap_version = CLAP_VERSION;
+        host.host_data = d;
+        host.name = "Synth.is";
+        host.vendor = "Synth.is";
+        host.url = "https://synth.is";
+        host.version = "0";
+        host.get_extension = [] (const clap_host_t*, const char*) -> const void* { return nullptr; };
+        host.request_restart = [] (const clap_host_t*) {};
+        host.request_process = [] (const clap_host_t*) {};
+        host.request_callback = [] (const clap_host_t*) {};
+    }
+};
+
+} // namespace
+
+struct WclapRack::Impl
+{
+    juce::CriticalSection lock;
+    bool bridgeHeld = false;
+    std::vector<Device> devices;
+    std::vector<std::unique_ptr<Host>> hosts; // keep the clap_host_t addresses stable
+    std::map<juce::String, void*> modules;     // bundleKey -> wclap_open handle
+    juce::var rackJson;
+    double rate = 48000.0;
+    int maxBlock = 512;
+    bool hasSource = false;
+
+    static void closeModule (void* m) { if (m != nullptr) wclap_close (m); }
+
+    ~Impl()
+    {
+        // order matters: wclap_global_deinit ABORTS while a WCLAP is still open, so plugins are
+        // destroyed and modules closed BEFORE the bridge refcount is released
+        for (auto& d : devices)
+        {
+            if (d.plugin != nullptr)
+            {
+                d.plugin->stop_processing (d.plugin);
+                d.plugin->deactivate (d.plugin);
+                d.plugin->destroy (d.plugin);
+                d.plugin = nullptr;
+            }
+        }
+        for (auto& [k, m] : modules) closeModule (m);
+        modules.clear();
+        if (bridgeHeld) { wclapBridgeRelease(); bridgeHeld = false; }
+    }
+
+    void* openBundle (const juce::String& key, const juce::File& bundleDir, const juce::File& dataDir,
+                      juce::String& why)
+    {
+        if (auto it = modules.find (key); it != modules.end()) return it->second;
+        auto presets = dataDir.getChildFile ("presets");
+        auto cache = dataDir.getChildFile ("cache");
+        auto var = dataDir.getChildFile ("var");
+        // the bridge preopens these WASI dirs, so they must exist before wclap_open_with_dirs
+        for (const auto* d : { &presets, &cache, &var })
+            d->createDirectory();
+        void* m = wclap_open_with_dirs (bundleDir.getFullPathName().toRawUTF8(),
+                                        presets.getFullPathName().toRawUTF8(),
+                                        cache.getFullPathName().toRawUTF8(),
+                                        var.getFullPathName().toRawUTF8());
+        char err[512] = {};
+        if (m != nullptr && wclap_get_error (m, err, sizeof err)) { why = err; closeModule (m); return nullptr; }
+        if (m == nullptr) { why = "wclap_open_with_dirs failed"; return nullptr; }
+        modules[key] = m;
+        return m;
+    }
+
+    // Build the param-value events from rack.json's params map and flush them (host-side param set).
+    bool applyParams (Device& d, const juce::var& paramsVar, juce::String& why)
+    {
+        if (d.params == nullptr || ! paramsVar.isObject()) return true;
+        std::vector<clap_event_param_value_t> evs;
+        const auto* obj = paramsVar.getDynamicObject();
+        const auto& props = obj->getProperties();
+        for (int pi = 0; pi < props.size(); ++pi)
+        {
+            const auto id = props.getName (pi);
+            const auto pid = id.toString().getIntValue();
+            clap_event_param_value_t e {};
+            e.header.size = sizeof e;
+            e.header.time = 0;
+            e.header.type = CLAP_EVENT_PARAM_VALUE;
+            e.param_id = (clap_id) pid;
+            e.value = (double) paramsVar[id];
+            evs.push_back (e);
+        }
+        if (evs.empty()) return true;
+        clap_input_events_t in { &evs,
+            [] (const clap_input_events_t* x) -> uint32_t { return (uint32_t) ((std::vector<clap_event_param_value_t>*) x->ctx)->size(); },
+            [] (const clap_input_events_t* x, uint32_t i) -> const clap_event_header_t*
+            { return &(*((std::vector<clap_event_param_value_t>*) x->ctx))[i].header; } };
+        clap_output_events_t out { nullptr, [] (const clap_output_events_t*, const clap_event_header_t*) { return true; } };
+        d.params->flush (d.plugin, &in, &out); // CLAP flush returns void
+        return true;
+    }
+
+    bool createDevice (Device& d, void* module, const juce::var& devVar, juce::String& why)
+    {
+        hosts.push_back (std::make_unique<Host> (&d));
+        auto& host = *hosts.back();
+        const auto* factory = (const clap_plugin_factory_t*) wclap_get_factory (module, CLAP_PLUGIN_FACTORY_ID);
+        if (factory == nullptr) { why = "no clap.plugin-factory in bundle " + d.bundleKey; return false; }
+        d.pluginId = devVar["plugin"].toString();
+        d.plugin = factory->create_plugin (factory, &host.host, d.pluginId.toRawUTF8());
+        if (d.plugin == nullptr) { why = "create_plugin failed for " + d.pluginId; return false; }
+        if (! d.plugin->init (d.plugin)) { why = "init failed " + d.pluginId; return false; }
+        if (! d.plugin->activate (d.plugin, rate, 1, (uint32_t) maxBlock)) { why = "activate failed " + d.pluginId; return false; }
+        d.state = (const clap_plugin_state_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_STATE);
+        d.params = (const clap_plugin_params_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_PARAMS);
+        d.latencyExt = (const clap_plugin_latency_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_LATENCY);
+        if (const auto* ports = (const clap_plugin_audio_ports_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_AUDIO_PORTS))
+        {
+            const auto nIn = ports->count (d.plugin, true);
+            const auto nOut = ports->count (d.plugin, false);
+            clap_audio_port_info_t info {};
+            if (nIn > 0 && ports->get (d.plugin, 0, true, &info)) d.inChannels = info.channel_count;
+            if (nOut > 0 && ports->get (d.plugin, 0, false, &info)) d.outChannels = info.channel_count;
+        }
+        d.plugin->start_processing (d.plugin);
+        applyParams (d, devVar["params"], why);
+        d.latency = d.latencyExt != nullptr ? d.latencyExt->get (d.plugin) : 0;
+        d.scratch.setSize (2, maxBlock);
+        renderSilence (d, kSettleFrames); // the Six Sines settle block
+        return true;
+    }
+
+    // render  of silence in maxBlock-sized chunks: a single process() call must never
+    // exceed the block size the plugin was activated with (activate(sr, 1, maxBlock))
+    void renderSilence (Device& d, int frames)
+    {
+        for (int done = 0; done < frames; done += maxBlock)
+            renderSilenceChunk (d, std::min (maxBlock, frames - done));
+    }
+
+    void renderSilenceChunk (Device& d, int frames)
+    {
+        clap_audio_buffer_t in {};
+        float* inCh[2] = { d.scratch.getWritePointer (0), d.scratch.getWritePointer (1) };
+        in.channel_count = 2;
+        in.data32 = inCh;
+        clap_audio_buffer_t out {};
+        float* outCh[2] = { d.scratch.getWritePointer (0), d.scratch.getWritePointer (1) };
+        out.channel_count = 2;
+        out.data32 = outCh;
+        clap_input_events_t inEv { nullptr,
+            [] (const clap_input_events_t*) -> uint32_t { return 0; },
+            [] (const clap_input_events_t*, uint32_t) -> const clap_event_header_t* { return nullptr; } };
+        clap_output_events_t outEv { nullptr, [] (const clap_output_events_t*, const clap_event_header_t*) { return true; } };
+        clap_process_t pr {};
+        pr.steady_time = d.steady;
+        pr.frames_count = (uint32_t) frames;
+        pr.audio_inputs = &in;
+        pr.audio_inputs_count = 1;
+        pr.audio_outputs = &out;
+        pr.audio_outputs_count = 1;
+        pr.in_events = &inEv;
+        pr.out_events = &outEv;
+        d.scratch.clear();
+        d.plugin->process (d.plugin, &pr);
+        d.steady += frames;
+    }
+
+    // One process() chunk of one device: in -> out (separate buffers; in-place is not assumed).
+    void runDevice (Device& d, const float* inL, const float* inR, float* outL, float* outR, int frames,
+                    const std::vector<clap_event_header_t*>& events)
+    {
+        const uint32_t nIn = d.inChannels, nOut = d.outChannels;
+        clap_audio_buffer_t in {};
+        clap_audio_buffer_t* inPtr = nullptr;
+        if (inL != nullptr && nIn > 0)
+        {
+            std::vector<const float*> inCh (nIn, inL);
+            if (nIn > 1) inCh[1] = inR;
+            in.channel_count = nIn;
+            in.data32 = const_cast<float**> (inCh.data());
+            inPtr = &in;
+            d.inChStorage = std::move (inCh); // keep the array alive for the call
+            in.data32 = const_cast<float**> (d.inChStorage.data());
+        }
+        clap_audio_buffer_t out {};
+        std::vector<float*> outCh (nOut, outL);
+        if (nOut > 1) outCh[1] = outR;
+        out.channel_count = nOut;
+        out.data32 = outCh.data();
+        clap_input_events_t inEv { (void*) &events,
+            [] (const clap_input_events_t* x) -> uint32_t { return (uint32_t) ((std::vector<clap_event_header_t*>*) x->ctx)->size(); },
+            [] (const clap_input_events_t* x, uint32_t i) -> const clap_event_header_t*
+            { return (*((std::vector<clap_event_header_t*>*) x->ctx))[i]; } };
+        clap_output_events_t outEv { nullptr, [] (const clap_output_events_t*, const clap_event_header_t*) { return true; } };
+        clap_process_t pr {};
+        pr.steady_time = d.steady;
+        pr.frames_count = (uint32_t) frames;
+        pr.audio_inputs = inPtr;
+        pr.audio_inputs_count = inPtr != nullptr ? 1 : 0;
+        pr.audio_outputs = &out;
+        pr.audio_outputs_count = 1;
+        pr.in_events = &inEv;
+        pr.out_events = &outEv;
+        d.plugin->process (d.plugin, &pr);
+        d.steady += frames;
+    }
+};
+
+WclapRack::WclapRack() : impl_ (std::make_unique<Impl>()) {}
+WclapRack::~WclapRack() { unload(); }
+
+WclapRack::LoadResult WclapRack::load (const juce::File& rackDir, const juce::File& dataDir,
+                                       double sampleRate, int maxBlock)
+{
+    unload();
+    LoadResult r;
+    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+    auto& s = *impl_;
+    const juce::ScopedLock sl (s.lock);
+    if (! s.bridgeHeld)
+    {
+        if (! wclapBridgeAcquire (r.detail)) return r;   // wclap_global_init on first use, shared with WclapEngine
+        s.bridgeHeld = true;
+    }
+    s.rate = sampleRate;
+    s.maxBlock = std::max (64, maxBlock);
+
+    const auto rackFile = rackDir.getChildFile ("rack.json");
+    const auto manifestFile = rackDir.getChildFile ("MANIFEST.json");
+    if (! rackFile.existsAsFile() || ! manifestFile.existsAsFile())
+    {
+        r.detail = "not a wclap-rack bundle (no rack.json / MANIFEST.json)";
+        return r;
+    }
+    auto rack = juce::JSON::parse (rackFile);
+    auto manifest = juce::JSON::parse (manifestFile);
+    if (! rack.isObject() || ! manifest.isObject()) { r.detail = "rack.json / MANIFEST.json not objects"; return r; }
+    if (rack["format"].toString() != "wclap-rack") { r.detail = "rack.format is not wclap-rack"; return r; }
+    s.rackJson = rack;
+    rackName_ = rack["name"].toString();
+
+    // sha256-verify each bundle's module.wasm against the MANIFEST before opening
+    auto verifyBundle = [&] (const juce::String& key, juce::String& why) -> bool
+    {
+        const auto entry = manifest[juce::Identifier (key)];
+        const auto sha = entry["sha256"].toString();
+        const auto wasm = rackDir.getChildFile ("bundles").getChildFile (key).getChildFile ("module.wasm");
+        if (! wasm.existsAsFile()) { why = "missing bundles/" + key + "/module.wasm"; return false; }
+        juce::MemoryBlock mb;
+        if (! wasm.loadFileAsData (mb)) { why = "cannot read module.wasm for " + key; return false; }
+        const auto hex = sha256mini::hex (mb.getData(), mb.getSize());
+        if (sha.isNotEmpty() && juce::String (hex) != sha) { why = "sha256 mismatch for bundle " + key; return false; }
+        return true;
+    };
+
+    // source first (if any), then devices in order
+    std::vector<std::pair<juce::var, bool>> plan; // (device var, isSource)
+    if (rack["source"].isObject()) plan.emplace_back (rack["source"], true);
+    if (rack["devices"].isArray())
+        for (const auto& d : *rack["devices"].getArray())
+            plan.emplace_back (d, false);
+
+    s.devices.reserve (plan.size()); // stable addresses: Host holds Device*
+    for (auto& [devVar, isSource] : plan)
+    {
+        s.devices.emplace_back();
+        Device& d = s.devices.back();
+        d.bundleKey = devVar["bundle"].toString();
+        d.isSource = isSource;
+        d.bypassed = devVar["on"].isBool() && ! (bool) devVar["on"];
+        juce::String why;
+        if (! verifyBundle (d.bundleKey, why)) { r.detail = why; return r; }
+        const auto bundleDir = rackDir.getChildFile ("bundles").getChildFile (d.bundleKey);
+        void* module = s.openBundle (d.bundleKey, bundleDir, dataDir.getChildFile (d.bundleKey), why);
+        if (module == nullptr) { r.detail = why; return r; }
+        if (! s.createDevice (d, module, devVar, why)) { r.detail = why; return r; }
+        deviceNames_.push_back (d.pluginId);
+        deviceSource_.push_back (isSource);
+        deviceBypassed_.push_back (d.bypassed);
+    }
+
+    s.hasSource = rack["source"].isObject();
+    latencySum_ = 0;
+    for (const auto& d : s.devices)
+        if (! d.bypassed)
+            latencySum_ += d.latency;
+
+    loaded_ = true;
+    r.ok = true;
+    r.numDevices = (int) s.devices.size();
+    r.hasSource = s.hasSource;
+    r.loadMs = juce::Time::getMillisecondCounterHiRes() - t0;
+    return r;
+}
+
+bool WclapRack::reactivate (double sampleRate, int maxBlock)
+{
+    // state carries over only via saveState/loadState; a fresh rate re-creates the plugins
+    juce::MemoryBlock state;
+    const bool had = saveState (state);
+    const juce::ScopedLock sl (impl_->lock);
+    impl_->rate = sampleRate;
+    impl_->maxBlock = std::max (64, maxBlock);
+    for (auto& d : impl_->devices)
+    {
+        if (d.plugin == nullptr) continue;
+        d.plugin->stop_processing (d.plugin);
+        d.plugin->deactivate (d.plugin);
+        if (! d.plugin->activate (d.plugin, sampleRate, 1, (uint32_t) impl_->maxBlock)) return false;
+        d.plugin->start_processing (d.plugin);
+        d.scratch.setSize (2, impl_->maxBlock);
+        d.steady = 0;
+        impl_->renderSilence (d, kSettleFrames);
+    }
+    if (had && state.getSize() > 0) loadState (state.getData(), state.getSize());
+    return true;
+}
+
+void WclapRack::unload()
+{
+    const juce::ScopedLock sl (impl_->lock);
+    auto& s = *impl_;
+    // destroy plugins and close modules BEFORE releasing the bridge (deinit aborts otherwise)
+    for (auto& d : s.devices)
+    {
+        if (d.plugin != nullptr)
+        {
+            d.plugin->stop_processing (d.plugin);
+            d.plugin->deactivate (d.plugin);
+            d.plugin->destroy (d.plugin);
+            d.plugin = nullptr;
+        }
+    }
+    s.devices.clear();
+    s.hosts.clear();
+    for (auto& [k, m] : s.modules) Impl::closeModule (m);
+    s.modules.clear();
+    if (s.bridgeHeld) { wclapBridgeRelease(); s.bridgeHeld = false; }
+    impl_->rackJson = juce::var();
+    loaded_ = false;
+    rackName_.clear();
+    deviceNames_.clear();
+    deviceSource_.clear();
+    deviceBypassed_.clear();
+    latencySum_ = 0;
+}
+
+void WclapRack::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    if (! loaded_) { buffer.clear(); return; }
+    auto& s = *impl_;
+    // Hold the lock for the WHOLE process() call: load/unload/state run on the message thread and
+    // destroy plugins + close modules under the same lock. Try-lock: behind a load, render silence
+    // rather than wait (same discipline as WclapEngine).
+    juce::ScopedTryLock tl (s.lock);
+    if (! tl.isLocked()) { buffer.clear(); return; }
+
+    const int frames = buffer.getNumSamples();
+    auto* src = s.hasSource && ! s.devices.empty() ? &s.devices[0] : nullptr;
+
+    // The source renders from MIDI events (no audio input); effects then process its output.
+    if (src != nullptr)
+    {
+        buffer.clear();
+        src->noteEvents.clear();
+        src->midiEvents.clear();
+        for (const auto& m : midi)
+        {
+            const auto msg = m.getMessage();
+            const auto t = (uint32_t) std::min<juce::int64> (frames - 1, std::max<juce::int64> (0, m.samplePosition));
+            if (msg.isNoteOnOrOff())
+            {
+                clap_event_note_t e {};
+                e.header.size = sizeof e;
+                e.header.time = t;
+                e.header.type = msg.isNoteOn() ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
+                e.note_id = -1;
+                e.port_index = 0;
+                e.channel = (int16_t) msg.getChannel();
+                e.key = (int16_t) msg.getNoteNumber();
+                e.velocity = msg.isNoteOn() ? msg.getFloatVelocity() : 0.0;
+                src->noteEvents.push_back (e);
+            }
+            else if (msg.getRawDataSize() >= 1 && msg.getRawDataSize() <= 3 && (msg.getRawData()[0] & 0xF0) != 0xF0)
+            {
+                clap_event_midi_t e {};
+                e.header.size = sizeof e;
+                e.header.time = t;
+                e.header.type = CLAP_EVENT_MIDI;
+                e.port_index = 0;
+                std::memcpy (e.data, msg.getRawData(), std::min (sizeof e.data, (size_t) msg.getRawDataSize()));
+                src->midiEvents.push_back (e);
+            }
+        }
+        std::vector<clap_event_header_t*> evs;
+        for (auto& e : src->noteEvents) evs.push_back (&e.header);
+        for (auto& e : src->midiEvents) evs.push_back (&e.header);
+        // sort by time (events from a MidiBuffer are already ordered, but keep the contract)
+        std::stable_sort (evs.begin(), evs.end(),
+                          [] (const clap_event_header_t* a, const clap_event_header_t* b) { return a->time < b->time; });
+        s.runDevice (*src, nullptr, nullptr, buffer.getWritePointer (0),
+                     buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : buffer.getWritePointer (0),
+                     frames, evs);
+    }
+
+    float* L = buffer.getWritePointer (0);
+    float* R = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : L;
+    auto& scratch = s.devices.empty() ? buffer : s.devices.back().scratch;
+    scratch.setSize (2, std::max (frames, 1), false, true, false);
+
+    float* curL = L;
+    float* curR = R;
+    float* nextL = scratch.getWritePointer (0);
+    float* nextR = scratch.getWritePointer (1);
+
+    for (auto& d : s.devices)
+    {
+        if (d.isSource || d.bypassed) continue;
+        s.runDevice (d, curL, curR, nextL, nextR, frames, {});
+        std::swap (curL, nextL);
+        std::swap (curR, nextR);
+    }
+    // copy back if the chain swapped into scratch
+    if (curL != L)
+    {
+        std::memcpy (L, curL, sizeof (float) * (size_t) frames);
+        if (R != L) std::memcpy (R, curR, sizeof (float) * (size_t) frames);
+    }
+}
+
+bool WclapRack::saveState (juce::MemoryBlock& dest)
+{
+    const juce::ScopedLock sl (impl_->lock);
+    juce::Array<juce::var> devs;
+    for (size_t i = 0; i < impl_->devices.size(); ++i)
+    {
+        auto& d = impl_->devices[i];
+        juce::MemoryBlock st;
+        if (d.state != nullptr)
+        {
+            Mem m; m.out = &st;
+            clap_ostream_t os { &m, [] (const clap_ostream_t* s, const void* p, uint64_t n) -> int64_t
+                { ((Mem*) s->ctx)->out->append (p, (size_t) n); return (int64_t) n; } };
+            if (! d.state->save (d.plugin, &os)) continue;
+        }
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("index", (int) i);
+        o->setProperty ("state", juce::Base64::toBase64 (st.getData(), st.getSize()));
+        devs.add (juce::var (o));
+    }
+    juce::DynamicObject* root = new juce::DynamicObject();
+    root->setProperty ("rack", impl_->rackJson.isVoid() ? juce::var (new juce::DynamicObject()) : impl_->rackJson);
+    root->setProperty ("devices", devs);
+    const auto json = juce::JSON::toString (juce::var (root));
+    dest.reset();
+    dest.append (json.toRawUTF8(), json.getNumBytesAsUTF8());
+    return true;
+}
+
+bool WclapRack::loadState (const void* data, size_t size)
+{
+    const juce::ScopedLock sl (impl_->lock);
+    const auto v = juce::JSON::parse (juce::String::fromUTF8 ((const char*) data, (int) size));
+    if (! v.isObject()) return false;
+    const auto devs = v["devices"];
+    if (! devs.isArray()) return false;
+    bool any = false;
+    for (const auto& dv : *devs.getArray())
+    {
+        const int index = (int) dv["index"];
+        if (index < 0 || (size_t) index >= impl_->devices.size()) continue;
+        auto& d = impl_->devices[(size_t) index];
+        if (d.state == nullptr) continue;
+        juce::MemoryBlock st;
+        {
+            juce::MemoryOutputStream mos (st, false);
+            juce::Base64::convertFromBase64 (mos, dv["state"].toString());
+            mos.flush();
+        }
+        Mem m; m.in = (const char*) st.getData(); m.size = st.getSize();
+        clap_istream_t is { &m, [] (const clap_istream_t* s, void* p, uint64_t n) -> int64_t
+            { auto* mm = (Mem*) s->ctx;
+              const auto k = std::min<size_t> ((size_t) n, mm->size - mm->rd);
+              std::memcpy (p, mm->in + mm->rd, k); mm->rd += k; return (int64_t) k; } };
+        if (d.state->load (d.plugin, &is)) { impl_->renderSilence (d, kSettleFrames); any = true; }
+    }
+    return any;
+}
+
+juce::String WclapRack::deviceName (int index) const
+{
+    return (index >= 0 && (size_t) index < deviceNames_.size()) ? deviceNames_[(size_t) index] : juce::String();
+}
+bool WclapRack::deviceIsSource (int index) const
+{
+    return (index >= 0 && (size_t) index < deviceSource_.size()) && deviceSource_[(size_t) index];
+}
+bool WclapRack::deviceBypassed (int index) const
+{
+    return (index >= 0 && (size_t) index < deviceBypassed_.size()) && deviceBypassed_[(size_t) index];
+}
+
+#endif // KROMOSYNTH_HAS_WCLAP

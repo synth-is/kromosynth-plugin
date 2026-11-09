@@ -45,7 +45,7 @@ public:
     /** `wclap` is a hosted CLAP-in-WebAssembly guest (`instrument.wclap/module.wasm`). resolve()
         returns it only in a build with SYNTHIS_WCLAP_HOST; everywhere else such a folder resolves as
         before (its sfz preview, or nothing). Chosen by SubstrateRouting.h. */
-    enum class Kind { none, sampler, faust, wclap };
+    enum class Kind { none, sampler, faust, wclap, wclapRack };
 
     /** The seven perceptual dimensions, in the index order of
         DescriptorLabelingService's DESCRIPTOR_DIMENSIONS. Fixed here rather

@@ -1386,7 +1386,7 @@ function render () {
     //
     // The region count moves to the detail line below, with the other measured
     // facts.
-    meta.textContent = e.kind === 'faust' ? 'live' : 'sampled';
+    meta.textContent = e.kind === 'faust' ? 'live' : e.kind === 'wclap' ? 'wclap' : e.kind === 'wclap-rack' ? 'rack' : 'sampled';
 
     top.appendChild(dot);
     top.appendChild(name);
