@@ -686,6 +686,14 @@ static const juce::Identifier kStateMacroLabel ("label");
 static const juce::Identifier kStateMacroValue ("value");
 static const juce::Identifier kStateWclap ("wclapState");
 static const juce::Identifier kStateWclapRack ("wclapRackState");
+static const juce::Identifier kStateWclapRackCc ("wclapRackCcMappings");
+static const juce::Identifier kStateWclapRackCcEntry ("cc");
+static const juce::Identifier kStateRackCcNumber ("ccNumber");
+static const juce::Identifier kStateRackCcChannel ("channel");
+static const juce::Identifier kStateRackCcDevice ("device");
+static const juce::Identifier kStateRackCcParam ("paramId");
+static const juce::Identifier kStateRackCcMin ("min");
+static const juce::Identifier kStateRackCcMax ("max");
 static const juce::Identifier kStateCcMappings ("ccMappings");
 static const juce::Identifier kStateCcMapping ("ccMapping");
 static const juce::Identifier kStateCcTarget ("target");
@@ -781,6 +789,27 @@ void KromosynthAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
         if (wclapRack_->saveState (rackState))
             tree.setProperty (kStateWclapRack, rackState, nullptr);
     }
+
+    // Rack device CC mappings (device index + param id are stable per rack document, so the table
+    // survives instrument reloads; written whenever at least one mapping exists).
+    {
+        juce::ValueTree cc (kStateWclapRackCc);
+        for (int s = 0; s < kMaxRackCcMappings; ++s)
+        {
+            const auto& m = rackCc_[(size_t) s];
+            if (! m.mapped.load()) continue;
+            juce::ValueTree e (kStateWclapRackCcEntry);
+            e.setProperty (kStateRackCcNumber, m.ccNumber.load(), nullptr);
+            e.setProperty (kStateRackCcChannel, m.channel.load(), nullptr);
+            e.setProperty (kStateRackCcDevice, m.device.load(), nullptr);
+            e.setProperty (kStateRackCcParam, (juce::int64) m.paramId.load(), nullptr);
+            e.setProperty (kStateRackCcMin, (double) m.minValue.load(), nullptr);
+            e.setProperty (kStateRackCcMax, (double) m.maxValue.load(), nullptr);
+            cc.addChild (e, -1, nullptr);
+        }
+        if (cc.getNumChildren() > 0)
+            tree.addChild (cc, -1, nullptr);
+    }
    #endif
 
     juce::MemoryOutputStream out (dest, false);
@@ -831,6 +860,40 @@ void KromosynthAudioProcessor::setStateInformation (const void* data, int size)
             pendingWclapRackState_ = *mb;
        #endif
     }
+
+   #if KROMOSYNTH_HAS_WCLAP
+    // Rack device CC mappings: plain data (device index + param id + range), so they apply
+    // immediately, rack loaded or not — the audio thread only ever reads them under an active rack.
+    for (int s = 0; s < kMaxRackCcMappings; ++s)
+    {
+        auto& m = rackCc_[(size_t) s];
+        m.mapped.store (false);
+        m.armed.store (false);
+        m.ccNumber.store (-1);
+        m.channel.store (-1);
+    }
+    rackCcLearnSlot_.store (-1);
+    if (const auto cc = tree.getChildWithName (kStateWclapRackCc); cc.isValid())
+        for (const auto& e : cc)
+        {
+            const int ccNum = (int) e.getProperty (kStateRackCcNumber);
+            const int ch = (int) e.getProperty (kStateRackCcChannel);
+            const int dev = (int) e.getProperty (kStateRackCcDevice);
+            if (ccNum < 0 || dev < 0) continue;
+            int slot = -1;
+            for (int s = 0; s < kMaxRackCcMappings; ++s)
+                if (! rackCc_[(size_t) s].mapped.load()) { slot = s; break; }
+            if (slot < 0) break;
+            auto& m = rackCc_[(size_t) slot];
+            m.ccNumber.store (ccNum);
+            m.channel.store (ch);
+            m.device.store (dev);
+            m.paramId.store ((juce::uint32) (juce::int64) e.getProperty (kStateRackCcParam));
+            m.minValue.store ((float) (double) e.getProperty (kStateRackCcMin));
+            m.maxValue.store ((float) (double) e.getProperty (kStateRackCcMax));
+            m.mapped.store (true);
+        }
+   #endif
 
     // The CC mapping table. Absent in a session saved before mappings existed,
     // which means no mappings; present, it replaces whatever is here. Applied
@@ -2259,6 +2322,186 @@ void KromosynthAudioProcessor::handleCcMessages (juce::MidiBuffer& midiMessages)
         midiMessages.swapWith (ccFilteredMidi_);
 }
 
+#if KROMOSYNTH_HAS_WCLAP
+std::vector<KromosynthAudioProcessor::RackCcInfo> KromosynthAudioProcessor::rackCcMappings() const
+{
+    // Message thread. Names resolve through the loaded rack when there is one, so the shell can
+    // show "WetChorus · feedback" rather than "device 1 · param 7".
+    std::vector<RackCcInfo> out;
+    auto* rack = wclapRack();
+    for (int s = 0; s < kMaxRackCcMappings; ++s)
+    {
+        const auto& m = rackCc_[(size_t) s];
+        const bool mapped = m.mapped.load();
+        const bool armed = m.armed.load();
+        if (! mapped && ! armed) continue;
+        RackCcInfo info;
+        info.mapped = mapped;
+        info.slot = s;
+        info.ccNumber = m.ccNumber.load();
+        info.channel = m.channel.load();
+        info.device = m.device.load();
+        info.paramId = m.paramId.load();
+        info.minValue = m.minValue.load();
+        info.maxValue = m.maxValue.load();
+        if (rack != nullptr && info.device >= 0)
+        {
+            info.deviceName = rack->deviceName (info.device);
+            const int n = rack->numParams (info.device);
+            for (int i = 0; i < n; ++i)
+            {
+                WclapRack::ParamInfo pi;
+                if (rack->paramInfo (info.device, i, pi) && pi.id == info.paramId)
+                {
+                    info.paramName = pi.name;
+                    break;
+                }
+            }
+        }
+        out.push_back (std::move (info));
+    }
+    return out;
+}
+
+bool KromosynthAudioProcessor::rackLearnCc (int device, juce::uint32 paramId)
+{
+    // Message thread. The param's range is captured HERE so the audio thread, which only reads
+    // atomics, never has to ask the guest while a block is rendering.
+    auto* rack = wclapRack();
+    if (rack == nullptr) return false;
+
+    WclapRack::ParamInfo pi;
+    bool found = false;
+    const int n = rack->numParams (device);
+    for (int i = 0; i < n; ++i)
+        if (rack->paramInfo (device, i, pi) && pi.id == paramId) { found = true; break; }
+    if (! found) return false;
+
+    // Reuse the slot that already maps this (device, param) — re-learning rebinds the same knob —
+    // else the first free slot.
+    int slot = -1;
+    for (int s = 0; s < kMaxRackCcMappings; ++s)
+    {
+        const auto& m = rackCc_[(size_t) s];
+        if (m.mapped.load() && m.device.load() == device && m.paramId.load() == paramId) { slot = s; break; }
+    }
+    if (slot < 0)
+        for (int s = 0; s < kMaxRackCcMappings; ++s)
+            if (! rackCc_[(size_t) s].mapped.load() && ! rackCc_[(size_t) s].armed.load()) { slot = s; break; }
+    if (slot < 0) return false;
+
+    auto& m = rackCc_[(size_t) slot];
+    m.device.store (device, std::memory_order_relaxed);
+    m.paramId.store (paramId, std::memory_order_relaxed);
+    m.minValue.store ((float) pi.minValue, std::memory_order_relaxed);
+    m.maxValue.store ((float) pi.maxValue, std::memory_order_relaxed);
+    m.ccNumber.store (-1, std::memory_order_relaxed);
+    m.channel.store (-1, std::memory_order_relaxed);
+    m.armed.store (true, std::memory_order_release);
+    rackCcLearnSlot_.store (slot, std::memory_order_release);
+    return true;
+}
+
+bool KromosynthAudioProcessor::rackClearCc (int ccNumber, int channel)
+{
+    // Message thread.
+    bool cleared = false;
+    for (int s = 0; s < kMaxRackCcMappings; ++s)
+    {
+        auto& m = rackCc_[(size_t) s];
+        if (! m.mapped.load()) continue;
+        if (m.ccNumber.load() != ccNumber || m.channel.load() != channel) continue;
+        m.mapped.store (false, std::memory_order_release);
+        m.ccNumber.store (-1, std::memory_order_relaxed);
+        m.channel.store (-1, std::memory_order_relaxed);
+        cleared = true;
+    }
+    return cleared;
+}
+
+void KromosynthAudioProcessor::rackSetParam (int device, juce::uint32 paramId, double value)
+{
+    // Message thread.
+    if (auto* rack = wclapRack())
+        rack->queueParam (device, paramId, value);
+}
+
+void KromosynthAudioProcessor::applyRackCcMappings (juce::MidiBuffer& midiMessages) noexcept
+{
+    // Audio thread. Same discipline as handleCcMessages: early-out when nothing is mapped and no
+    // learn is armed; mapped CCs are consumed so they do not ALSO reach the rack's source device
+    // as raw MIDI. The value is denormalised with the range captured at bind time.
+    if (active_ != Active::wclapRack || wclapRack_ == nullptr || midiMessages.isEmpty())
+        return;
+
+    bool anyMapped = false;
+    for (int s = 0; s < kMaxRackCcMappings; ++s)
+        if (rackCc_[(size_t) s].mapped.load (std::memory_order_relaxed)) { anyMapped = true; break; }
+
+    const int learn = rackCcLearnSlot_.load (std::memory_order_acquire);
+    if (! (anyMapped || learn >= 0))
+        return;
+
+    ccFilteredMidi_.clear();
+    bool consumedAny = false;
+
+    for (const auto meta : midiMessages)
+    {
+        const auto m = meta.getMessage();
+        bool keep = true;
+
+        if (m.isController())
+        {
+            const int num = m.getControllerNumber();
+            const int ch  = m.getChannel();
+            const int val = m.getControllerValue();
+
+            if (learn >= 0 && learn < kMaxRackCcMappings)
+            {
+                auto& slot = rackCc_[(size_t) learn];
+                slot.ccNumber.store (num, std::memory_order_relaxed);
+                slot.channel.store (ch, std::memory_order_relaxed);
+                slot.armed.store (false, std::memory_order_relaxed);
+                slot.mapped.store (true, std::memory_order_release);
+
+                int expected = learn;
+                rackCcLearnSlot_.compare_exchange_strong (expected, -1,
+                                                           std::memory_order_acq_rel,
+                                                           std::memory_order_acquire);
+                keep = false;
+                consumedAny = true;
+            }
+            else
+            {
+                for (int s = 0; s < kMaxRackCcMappings; ++s)
+                {
+                    const auto& mp = rackCc_[(size_t) s];
+                    if (! mp.mapped.load (std::memory_order_relaxed)) continue;
+                    if (mp.ccNumber.load (std::memory_order_relaxed) != num) continue;
+                    if (mp.channel.load (std::memory_order_relaxed) != ch) continue;
+
+                    const float lo = mp.minValue.load (std::memory_order_relaxed);
+                    const float hi = mp.maxValue.load (std::memory_order_relaxed);
+                    const float v01 = juce::jlimit (0.0f, 1.0f, val / 127.0f);
+                    // queueParam try-locks the rack; behind a load/unload the value is moot.
+                    wclapRack_->queueParam (mp.device.load (std::memory_order_relaxed),
+                                            mp.paramId.load (std::memory_order_relaxed),
+                                            (double) (lo + v01 * (hi - lo)));
+                    keep = false;
+                    consumedAny = true;
+                }
+            }
+        }
+
+        if (keep)
+            ccFilteredMidi_.addEvent (m, meta.samplePosition);
+    }
+
+    if (consumedAny)
+        midiMessages.swapWith (ccFilteredMidi_);
+}
+#endif // KROMOSYNTH_HAS_WCLAP
+
 void KromosynthAudioProcessor::applyCcMappings() noexcept
 {
     // Audio thread, once per block: the one-pole runs at BLOCK rate toward the
@@ -3387,6 +3630,11 @@ void KromosynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     // smoothing pass is 21 atomic loads when nothing is mapped.
     handleCcMessages (midiMessages);
     applyCcMappings();
+
+   #if KROMOSYNTH_HAS_WCLAP
+    // Rack device CC mappings ride the same discipline: a no-mapping rack takes the early-out inside.
+    applyRackCcMappings (midiMessages);
+   #endif
 
     // The STANDALONE on-screen keyboard's own notes, merged into the host
     // buffer (synthis-o2a.1). Placed AFTER the test-note drain above, so a test

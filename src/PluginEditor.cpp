@@ -808,6 +808,148 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
 
             done (juce::var (o));
         })
+       #if KROMOSYNTH_HAS_WCLAP
+        // ── rack device lines (the shell's expandable rows under a rack instrument) ──
+        .withNativeFunction ("rackDevices",
+                             [this] (const juce::Array<juce::var>&,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            juce::Array<juce::var> out;
+            if (auto* rack = proc_.wclapRack())
+            {
+                const int n = rack->numDevices();
+                for (int i = 0; i < n; ++i)
+                {
+                    auto* o = new juce::DynamicObject();
+                    o->setProperty ("index", i);
+                    o->setProperty ("name", rack->deviceName (i));
+                    o->setProperty ("pluginId", rack->devicePluginId (i));
+                    o->setProperty ("isSource", rack->deviceIsSource (i));
+                    o->setProperty ("bypassed", rack->deviceBypassed (i));
+                    o->setProperty ("numParams", rack->numParams (i));
+                    out.add (juce::var (o));
+                }
+            }
+            done (juce::var (out));
+        })
+        .withNativeFunction ("rackOpenDevice",
+                             [this] (const juce::Array<juce::var>& args,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            auto* o = new juce::DynamicObject();
+            if (args.isEmpty() || ! args[0].isInt())
+            {
+                o->setProperty ("ok", false);
+                o->setProperty ("detail", "rackOpenDevice expects a device index");
+                done (juce::var (o));
+                return;
+            }
+            const int device = (int) args[0];
+            const bool had = rackView_ != nullptr;
+            openRackDevice (device);
+            o->setProperty ("ok", rackView_ != nullptr && rackViewDevice_ == device);
+            o->setProperty ("detail", rackView_ != nullptr ? juce::String() : "open failed — see the log");
+            o->setProperty ("replaced", had);
+            done (juce::var (o));
+        })
+        .withNativeFunction ("rackCloseDevice",
+                             [this] (const juce::Array<juce::var>&,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            closeRackDevice();
+            done (juce::var (true));
+        })
+        .withNativeFunction ("rackDeviceOpen",
+                             [this] (const juce::Array<juce::var>&,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            done (juce::var (rackViewDevice_));
+        })
+        .withNativeFunction ("rackParams",
+                             [this] (const juce::Array<juce::var>& args,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            juce::Array<juce::var> out;
+            auto* rack = proc_.wclapRack();
+            if (rack != nullptr && ! args.isEmpty() && args[0].isInt())
+            {
+                const int device = (int) args[0];
+                const int n = rack->numParams (device);
+                for (int i = 0; i < n; ++i)
+                {
+                    WclapRack::ParamInfo pi;
+                    if (! rack->paramInfo (device, i, pi)) continue;
+                    double value = pi.defaultValue;
+                    rack->paramValue (device, pi.id, value);
+                    auto* o = new juce::DynamicObject();
+                    o->setProperty ("id", (juce::int64) pi.id);
+                    o->setProperty ("name", pi.name);
+                    o->setProperty ("min", pi.minValue);
+                    o->setProperty ("max", pi.maxValue);
+                    o->setProperty ("default", pi.defaultValue);
+                    o->setProperty ("value", value);
+                    o->setProperty ("hidden", pi.hidden);
+                    o->setProperty ("readOnly", pi.readOnly);
+                    o->setProperty ("stepped", pi.stepped);
+                    out.add (juce::var (o));
+                }
+            }
+            done (juce::var (out));
+        })
+        .withNativeFunction ("rackSetParam",
+                             [this] (const juce::Array<juce::var>& args,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            // args: device, paramId, value (raw units)
+            bool ok = false;
+            if (args.size() >= 3 && args[0].isInt() && args[2].isDouble())
+            {
+                proc_.rackSetParam ((int) args[0], (juce::uint32) (juce::int64) args[1], (double) args[2]);
+                ok = true;
+            }
+            done (juce::var (ok));
+        })
+        .withNativeFunction ("rackCcMappings",
+                             [this] (const juce::Array<juce::var>&,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            juce::Array<juce::var> out;
+            for (const auto& m : proc_.rackCcMappings())
+            {
+                auto* o = new juce::DynamicObject();
+                o->setProperty ("mapped", m.mapped);
+                o->setProperty ("cc", m.ccNumber);
+                o->setProperty ("channel", m.channel);
+                o->setProperty ("device", m.device);
+                o->setProperty ("paramId", (juce::int64) m.paramId);
+                o->setProperty ("min", (double) m.minValue);
+                o->setProperty ("max", (double) m.maxValue);
+                o->setProperty ("deviceName", m.deviceName);
+                o->setProperty ("paramName", m.paramName);
+                out.add (juce::var (o));
+            }
+            done (juce::var (out));
+        })
+        .withNativeFunction ("rackLearnCc",
+                             [this] (const juce::Array<juce::var>& args,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            // args: device, paramId — arms learn; the next CC received becomes the mapping
+            bool ok = false;
+            if (args.size() >= 2 && args[0].isInt())
+                ok = proc_.rackLearnCc ((int) args[0], (juce::uint32) (juce::int64) args[1]);
+            done (juce::var (ok));
+        })
+        .withNativeFunction ("rackClearCc",
+                             [this] (const juce::Array<juce::var>& args,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            bool ok = false;
+            if (args.size() >= 2 && args[0].isInt() && args[1].isInt())
+                ok = proc_.rackClearCc ((int) args[0], (int) args[1]);
+            done (juce::var (ok));
+        })
+       #endif
         .withNativeFunction ("logFromShell",
                              [this] (const juce::Array<juce::var>& args,
                                      juce::WebBrowserComponent::NativeFunctionCompletion done)
@@ -1433,6 +1575,9 @@ KromosynthAudioProcessorEditor::~KromosynthAudioProcessorEditor()
 
    #if KROMOSYNTH_HAS_WCLAP
     engineView_.reset();   // closes the engine's gui before the processor can unload the engine
+    rackView_.reset();     // same for a rack device overlay; rackHost_ dies with it (declared first)
+    rackCloseBtn_.reset();
+    rackHost_.reset();
    #endif
     proc_.logEvent ("editor_destroyed");
 }
@@ -1605,6 +1750,7 @@ void KromosynthAudioProcessorEditor::timerCallback()
 
    #if KROMOSYNTH_HAS_WCLAP
     syncEngineView();
+    syncRackDeviceView();
    #endif
 }
 
@@ -1641,6 +1787,91 @@ void KromosynthAudioProcessorEditor::pushActivity()
 }
 
 #if KROMOSYNTH_HAS_WCLAP
+// Forwards the WclapGuiHost surface to ONE device of the loaded WclapRack, so a WclapEngineView can
+// show that device's own editor page exactly as it shows a whole WclapEngine's.
+class KromosynthAudioProcessorEditor::RackDeviceGuiHost : public WclapGuiHost
+{
+public:
+    RackDeviceGuiHost (WclapRack& rack, int device) : rack_ (rack), device_ (device) {}
+
+    GuiOpenResult guiOpen (PageSink toPage) override { return rack_.guiOpen (device_, std::move (toPage)); }
+    void guiClose() override { rack_.guiClose (device_); }
+    bool guiReceive (const void* data, size_t size) override { return rack_.guiReceive (device_, data, size); }
+    void guiService() override { rack_.guiService(); }
+    int generation() const noexcept override { return rack_.generation(); }
+    juce::File bundleDir() const override { return rack_.deviceBundleDir (device_); }
+
+private:
+    WclapRack& rack_;
+    int device_;
+};
+
+void KromosynthAudioProcessorEditor::openRackDevice (int device)
+{
+    auto* rack = proc_.wclapRack();
+    if (rack == nullptr || device < 0 || device >= rack->numDevices())
+    {
+        proc_.logEvent ("rack_device_ui_open_failed device=" + juce::String (device) + " reason=no rack");
+        return;
+    }
+
+    closeRackDevice();
+
+    rackHost_ = std::make_unique<RackDeviceGuiHost> (*rack, device);
+    auto view = std::make_unique<WclapEngineView> (*rackHost_, [this] (const juce::String& line) { proc_.logEvent (line); });
+
+    if (! view->ok())
+    {
+        proc_.logEvent ("rack_device_ui_open_failed device=" + juce::String (device)
+                        + " name=" + rack->deviceName (device) + " " + view->problem());
+        rackHost_.reset();
+        return;
+    }
+
+    rackViewDevice_ = device;
+    rackView_ = std::move (view);
+
+    rackCloseBtn_ = std::make_unique<juce::TextButton> ("rackClose");
+    rackCloseBtn_->setButtonText (juce::String::fromUTF8 ("\xC3\x97")); // ×
+    rackCloseBtn_->setTooltip ("Close this device's editor");
+    rackCloseBtn_->onClick = [this] { closeRackDevice(); };
+
+    addAndMakeVisible (*rackView_);
+    addAndMakeVisible (*rackCloseBtn_);
+    resized();   // lays the overlay over the whole editor and zeroes the shell's rectangle
+    rackCloseBtn_->toFront (true);
+
+    proc_.logEvent ("rack_device_ui_open device=" + juce::String (device)
+                    + " name=" + rack->deviceName (device));
+}
+
+void KromosynthAudioProcessorEditor::closeRackDevice()
+{
+    if (rackView_ == nullptr && rackHost_ == nullptr) return;
+
+    const int was = rackViewDevice_;
+    rackView_.reset();      // ~WclapEngineView calls guiClose on the host (the rack device)
+    rackCloseBtn_.reset();
+    rackHost_.reset();
+    rackViewDevice_ = -1;
+    resized();
+
+    if (browser_ != nullptr)
+        browser_->emitEventIfBrowserIsVisible ("rackDeviceClosed", juce::var (was));
+
+    proc_.logEvent ("rack_device_ui_close device=" + juce::String (was));
+}
+
+void KromosynthAudioProcessorEditor::syncRackDeviceView()
+{
+    // The rack the overlay's page talks to is gone (another instrument loaded, or a re-activation
+    // bumped the generation): the page's picture is stale, so close rather than patch.
+    if (rackView_ == nullptr) return;
+    auto* rack = proc_.wclapRack();
+    if (rack == nullptr || rackView_->generation() != rack->generation())
+        closeRackDevice();
+}
+
 void KromosynthAudioProcessorEditor::syncEngineView()
 {
     auto* eng = proc_.wclapEngine();
@@ -1758,6 +1989,20 @@ void KromosynthAudioProcessorEditor::resized()
         const int w = juce::jmin (pref.x > 0 ? pref.x : 900, bounds.getWidth() - kShellMinWidth);
         engineView_->setVisible (w >= 200);
         if (w >= 200) engineView_->setBounds (bounds.removeFromRight (w));
+    }
+
+    // A rack device overlay TAKES OVER the plugin view: it gets everything the shell had, and the
+    // shell's webview is given a zero rectangle — a native webview over another is invisible
+    // (juce_NSViewComponent.h), so overlapping would not work. The X button gets the 30 px strip
+    // ABOVE the overlay's webview (JUCE-rendered, no overlap), not on top of it.
+    if (rackView_ != nullptr)
+    {
+        auto overlay = bounds;
+        auto strip = overlay.removeFromTop (30);
+        rackView_->setBounds (overlay);
+        if (rackCloseBtn_ != nullptr)
+            rackCloseBtn_->setBounds (strip.withTrimmedLeft (strip.getWidth() - 34).withSizeKeepingCentre (28, 24));
+        bounds = {};   // the shell/site below get a zero rectangle while the overlay is up
     }
    #endif
 

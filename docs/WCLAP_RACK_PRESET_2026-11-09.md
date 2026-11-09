@@ -86,3 +86,28 @@ Root causes fixed in WclapRack.cpp:
 
 Headless probe (bridge libs from build/stage1) runs the identical sequence clean under
 MallocScribble, incl. source with audio_inputs_count=0.
+
+## Rack device UI + parameter control (2026-11-09, later)
+
+The shell's instrument list gives a wclap-rack entry an expandable "devices" toggle: one line per
+plugin in the rack (name from the CLAP descriptor, source/off badges). Loading a rack auto-expands
+its lines once.
+
+- Clicking a device line (or its "ui" button) opens THAT plugin's own editor page over the whole
+  plugin view: a native WclapEngineView (WKWebView serving the bundle's ui/ over clap.webview) with
+  an X button in a 30 px strip above it (native webviews can't overlap, so the shell's webview gets a
+  zero rectangle while the overlay is up). One device at a time; closing (X or loading another
+  instrument) emits `rackDeviceClosed` to the page. WclapEngineView now takes any WclapGuiHost
+  (new src/WclapGuiHost.h) — WclapEngine and a per-device WclapRack adapter both implement it.
+  WclapRack grew per-device guiOpen/guiClose/guiReceive/guiService (clap.gui webview api +
+  clap.webview relay through a per-device host extension, request_callback -> on_main_thread).
+- Each line's "params" expands sliders for the device's CLAP params (numParams/paramInfo/paramValue,
+  set via queueParam -> CLAP_EVENT_PARAM_VALUE at the next process() start). Each param has a "cc"
+  learn button: arm, send a MIDI CC, and the mapping is stored (processor rackCc_ table, persisted in
+  the session under wclapRackCcMappings). Mapped CCs are routed in processBlock
+  (applyRackCcMappings, 0..1 denormalised with the range captured at bind time) and consumed before
+  the rack's source sees them as raw MIDI. Click a learned badge to unlearn.
+- Native functions for the shell: rackDevices, rackOpenDevice, rackCloseDevice, rackDeviceOpen,
+  rackParams, rackSetParam, rackCcMappings, rackLearnCc, rackClearCc.
+
+Build verified with KROMOSYNTH_WCLAP_HOST=ON scripts/build.sh (verify-nocopy, 0 errors).

@@ -322,6 +322,43 @@ inline constexpr const char* kIndexHtml = R"HTML(<!DOCTYPE html>
   .row .confirm .no {
     background: transparent; color: var(--text-muted); border: 1px solid var(--border);
   }
+  /* Rack device lines: the expandable rows beneath a wclap-rack instrument entry. */
+  .row .devbtn {
+    flex: 0 0 auto; font: inherit; font-size: 11px; cursor: pointer;
+    background: var(--border-subtle); color: var(--text-muted);
+    border: 1px solid var(--border); border-radius: 4px; padding: 1px 7px;
+  }
+  .row .devbtn:hover { background: var(--border); color: var(--text-primary); }
+  .row .devices { margin: 4px 0 3px 19px; display: flex; flex-direction: column; gap: 3px; }
+  .row .devline {
+    display: flex; align-items: center; gap: 8px; font-size: 12px;
+    padding: 3px 8px; border: 1px solid var(--border-subtle); border-radius: 5px;
+    background: var(--surface-base); cursor: pointer; color: var(--text-body);
+  }
+  .row .devline:hover { border-color: var(--border); }
+  .row .devline.open { border-color: var(--accent); background: var(--accent-surface); }
+  .row .devline .dname { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .devline .badge {
+    flex: 0 0 auto; font-size: 9.5px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--text-muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px;
+  }
+  .row .devline .badge.off { color: var(--warning); }
+  .row .devline .mini {
+    flex: 0 0 auto; font: inherit; font-size: 10.5px; cursor: pointer;
+    background: var(--border-subtle); color: var(--text-muted);
+    border: 1px solid var(--border); border-radius: 4px; padding: 0 6px;
+  }
+  .row .devline .mini:hover { background: var(--border); color: var(--text-primary); }
+  .row .params { margin: 1px 0 3px 10px; display: flex; flex-direction: column; gap: 2px; }
+  .row .param { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-body); }
+  .row .param .pname { flex: 0 0 32%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .param input[type=range] { flex: 1 1 auto; min-width: 40px; }
+  .row .param .pval { flex: 0 0 56px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-muted); }
+  .row .param .ccbadge {
+    flex: 0 0 auto; font-size: 10px; cursor: pointer; font-variant-numeric: tabular-nums;
+    color: var(--success); border: 1px solid var(--success-glow); border-radius: 4px; padding: 0 5px;
+  }
+  .row .param .ccbadge.learning { color: var(--warning); border-color: var(--warning); }
   .row .dot {
     width: 7px; height: 7px; border-radius: 50%;
     background: var(--border); flex: 0 0 auto;
@@ -1479,6 +1516,22 @@ function render () {
 
     top.appendChild(rm);
 
+    // A rack instrument gets an expand toggle: one line per plugin in the rack.
+    // Clicking a line opens that plugin's OWN editor over the plugin view.
+    let devWrap = null;
+    let devBtn = null;
+    if (e.kind === 'wclap-rack') {
+      devBtn = document.createElement('button');
+      devBtn.className = 'devbtn';
+      devBtn.textContent = '▸ devices';
+      devBtn.title = 'Show the plugins in this rack';
+      devBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        toggleDevices(e, row, devBtn, devWrap, function (w) { devWrap = w; });
+      });
+      top.appendChild(devBtn);
+    }
+
     row.appendChild(top);
 
     // Omitted entirely when there is nothing to say, rather than rendered as an
@@ -1507,6 +1560,13 @@ function render () {
 
     row.addEventListener('click', function () { load(e.id); });
     list.appendChild(row);
+
+    // Loading a rack auto-expands its device lines once, so the rack's shape
+    // is visible the moment it plays.
+    if (pendingAutoExpand === e.id && e.kind === 'wclap-rack' && devBtn) {
+      pendingAutoExpand = null;
+      toggleDevices(e, row, devBtn, devWrap, function (w) { devWrap = w; });
+    }
   });
 
   // After the rows exist, not before. Deferred a frame because the canvas and
@@ -1597,6 +1657,8 @@ async function load (id) {
     // silent instrument.
     if (r.ok) {
       currentId = id;
+      const ent = entries.find(function (x) { return x.id === id; });
+      if (ent && ent.kind === 'wclap-rack') pendingAutoExpand = id;
       setStatus('Loaded \u00b7 ' + r.regions + ' regions \u00b7 '
                 + r.tailSeconds.toFixed(1) + ' s tail');
     } else {
@@ -1616,6 +1678,195 @@ async function load (id) {
     if (spinner && spinner.parentNode) spinner.parentNode.removeChild(spinner);
     if (row) row.classList.remove('pending');
   }
+}
+
+// ── rack device lines ────────────────────────────────────────────────────────
+//
+// A wclap-rack instrument expands into one line per device in the rack. Clicking a line (or its "ui"
+// button) opens that plugin's OWN editor page over the plugin view — a native overlay with an X to
+// close; the native side tells us via the rackDeviceClosed event when it shut. "params" expands
+// sliders for the device's CLAP params, each with a "cc" learn button: arm it, send a MIDI CC, and
+// the mapping lands in the plugin state (it survives preset save/load and drives the param from
+// processBlock, consumed before the rack's source ever sees it as raw MIDI).
+let pendingAutoExpand = null;
+
+async function toggleDevices (e, row, btn, existing, setExisting) {
+  if (existing) {
+    existing.remove();
+    setExisting(null);
+    btn.textContent = '▸ devices';
+    return;
+  }
+  const wrap = document.createElement('div');
+  wrap.className = 'devices';
+  wrap.textContent = 'loading…';
+  row.appendChild(wrap);
+  setExisting(wrap);
+  btn.textContent = '▾ devices';
+  try {
+    const devices = await call('rackDevices');
+    const openIdx = await call('rackDeviceOpen');
+    wrap.innerHTML = '';
+    if (!devices || !devices.length) {
+      const empty = document.createElement('div');
+      empty.className = 'sub';
+      empty.textContent = 'no devices';
+      wrap.appendChild(empty);
+      return;
+    }
+    devices.forEach(function (d) { wrap.appendChild(deviceLine(d, openIdx)); });
+  } catch (err) {
+    wrap.textContent = String(err);
+  }
+}
+
+function deviceLine (d, openIdx) {
+  const line = document.createElement('div');
+  line.className = 'devline' + (openIdx === d.index ? ' open' : '');
+  line.dataset.index = d.index;
+
+  const name = document.createElement('span');
+  name.className = 'dname';
+  name.textContent = d.name + (d.pluginId && d.pluginId !== d.name ? '  (' + d.pluginId + ')' : '');
+  line.appendChild(name);
+
+  if (d.isSource) {
+    const b = document.createElement('span');
+    b.className = 'badge';
+    b.textContent = 'source';
+    line.appendChild(b);
+  }
+  if (d.bypassed) {
+    const b = document.createElement('span');
+    b.className = 'badge off';
+    b.textContent = 'off';
+    line.appendChild(b);
+  }
+
+  const ui = document.createElement('button');
+  ui.className = 'mini';
+  ui.textContent = 'ui';
+  ui.title = 'Open this plugin\u2019s own editor over the plugin view (X closes it)';
+  ui.addEventListener('click', function (ev) { ev.stopPropagation(); openDevice(d.index); });
+  line.appendChild(ui);
+
+  const paramsBtn = document.createElement('button');
+  paramsBtn.className = 'mini';
+  paramsBtn.textContent = 'params';
+  paramsBtn.title = 'Sliders for this plugin\u2019s parameters, with MIDI CC learn';
+  let paramsWrap = null;
+  paramsBtn.addEventListener('click', async function (ev) {
+    ev.stopPropagation();
+    if (paramsWrap) { paramsWrap.remove(); paramsWrap = null; return; }
+    paramsWrap = document.createElement('div');
+    paramsWrap.className = 'params';
+    paramsWrap.textContent = 'loading…';
+    line.appendChild(paramsWrap);
+    try {
+      const params = await call('rackParams', d.index);
+      const maps = await call('rackCcMappings');
+      paramsWrap.innerHTML = '';
+      (params || []).forEach(function (p) {
+        if (p.hidden) return;
+        paramsWrap.appendChild(paramRow(d, p, maps));
+      });
+      if (!params || !params.length) paramsWrap.textContent = 'no parameters';
+    } catch (err) { paramsWrap.textContent = String(err); }
+  });
+  line.appendChild(paramsBtn);
+
+  line.addEventListener('click', function () { openDevice(d.index); });
+  return line;
+}
+
+async function openDevice (index) {
+  try {
+    const r = await call('rackOpenDevice', index);
+    document.querySelectorAll('.devline.open').forEach(function (el) { el.classList.remove('open'); });
+    const el = document.querySelector('.devline[data-index="' + index + '"]');
+    if (r && r.ok && el) el.classList.add('open');
+    if (!r || !r.ok) setStatus('Could not open device ' + index + (r && r.detail ? ' — ' + r.detail : ''), 'err');
+  } catch (err) { setStatus(String(err), 'err'); }
+}
+
+function paramRow (d, p, mappings) {
+  const row = document.createElement('div');
+  row.className = 'param';
+
+  const nm = document.createElement('span');
+  nm.className = 'pname';
+  nm.textContent = p.name;
+  nm.title = p.name;
+  row.appendChild(nm);
+
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.min = p.min;
+  slider.max = p.max;
+  slider.step = p.stepped ? Math.max(1e-9, (p.max - p.min) / 100) : Math.max(1e-9, (p.max - p.min) / 1000);
+  slider.value = p.value;
+  if (p.readOnly) slider.disabled = true;
+  row.appendChild(slider);
+
+  const val = document.createElement('span');
+  val.className = 'pval';
+  val.textContent = Number(p.value).toPrecision(4);
+  row.appendChild(val);
+
+  slider.addEventListener('input', function () {
+    const v = parseFloat(slider.value);
+    val.textContent = Number(v).toPrecision(4);
+    call('rackSetParam', d.index, p.id, v).catch(function () {});
+  });
+
+  const map = (mappings || []).find(function (m) {
+    return m.mapped && m.device === d.index && Number(m.paramId) === Number(p.id);
+  });
+  const cc = document.createElement('button');
+  cc.className = 'ccbadge';
+  cc.textContent = map ? ('cc' + map.cc + '·ch' + map.channel) : 'cc';
+  cc.title = map
+    ? ('MIDI CC ' + map.cc + ' ch ' + map.channel + ' drives this parameter — click to unlearn')
+    : 'Arm MIDI learn: the next CC you send binds to this parameter';
+  cc.addEventListener('click', async function (ev) {
+    ev.stopPropagation();
+    if (map) {
+      await call('rackClearCc', map.cc, map.channel).catch(function () {});
+      cc.textContent = 'cc';
+      setStatus('Unlearned cc' + map.cc + ' ch' + map.channel);
+      return;
+    }
+    const ok = await call('rackLearnCc', d.index, p.id).catch(function () { return false; });
+    if (!ok) { setStatus('Learn failed — is the rack loaded?', 'err'); return; }
+    cc.textContent = '…';
+    cc.classList.add('learning');
+    setStatus('Learning… send a MIDI CC now');
+    const poll = setInterval(async function () {
+      const maps = await call('rackCcMappings').catch(function () { return null; });
+      const m2 = (maps || []).find(function (m) {
+        return m.mapped && m.device === d.index && Number(m.paramId) === Number(p.id) && m.cc >= 0;
+      });
+      if (m2) {
+        clearInterval(poll);
+        cc.classList.remove('learning');
+        cc.textContent = 'cc' + m2.cc + '·ch' + m2.channel;
+        setStatus('Learned cc' + m2.cc + ' ch' + m2.channel + ' → ' + d.name + ' · ' + p.name);
+      }
+    }, 400);
+    setTimeout(function () {
+      clearInterval(poll);
+      cc.classList.remove('learning');
+      if (cc.textContent === '…') cc.textContent = 'cc';
+    }, 15000);
+  });
+  row.appendChild(cc);
+  return row;
+}
+
+if (backend) {
+  backend.addEventListener('rackDeviceClosed', function () {
+    document.querySelectorAll('.devline.open').forEach(function (el) { el.classList.remove('open'); });
+  });
 }
 
 // ── the loaded instrument's own spectrogram ─────────────────────────────────

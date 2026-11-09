@@ -119,7 +119,7 @@ private:
     WclapEngineView& owner_;
 };
 
-WclapEngineView::WclapEngineView (WclapEngine& engine, std::function<void (const juce::String&)> log)
+WclapEngineView::WclapEngineView (WclapGuiHost& engine, std::function<void (const juce::String&)> log)
     : engine_ (engine), log_ (std::move (log))
 {
     openedAt_ = juce::Time::getMillisecondCounterHiRes();

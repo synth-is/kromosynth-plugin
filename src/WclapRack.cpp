@@ -8,12 +8,16 @@
 #include "WclapRack.h"
 #include "WclapEngine.h" // wclapBridgeAcquire/Release (shared bridge init)
 
+#include <juce_events/juce_events.h> // MessageManager::callAsync in Host::request_callback
+
 #include <clap/clap.h>
+#include <clap/ext/draft/webview.h>
 #include "wclap-bridge.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
 #include <map>
 
 // Compact SHA-256 (public-domain-style implementation) for MANIFEST verification. The plugin
@@ -111,16 +115,30 @@ struct Device
     const clap_plugin_params_t* params = nullptr;
     const clap_plugin_state_t* state = nullptr;
     const clap_plugin_latency_t* latencyExt = nullptr;
+    const clap_plugin_gui_t* gui = nullptr;         // clap.gui, webview api (per-device editor page)
+    const clap_plugin_webview_t* webview = nullptr; // clap.webview draft ext (frame relay)
 
     juce::String bundleKey, pluginId, name;
     bool isSource = false, bypassed = false;
     uint32_t latency = 0;
     uint32_t inChannels = 2, outChannels = 2; // from clap.audio-ports at create
 
+    // gui relay (message thread; toPage may be called from the audio thread and must only queue)
+    bool guiCreated = false;
+    juce::SpinLock sinkLock;
+    WclapGuiHost::PageSink toPage;
+    std::atomic<bool> mainThreadWanted { false };
+    std::shared_ptr<bool> alive;            // Impl-level: cleared when the rack is torn down
+
+    // queued param sets, flushed as PARAM_VALUE events at the start of the next process()
+    juce::SpinLock paramLock;
+    std::vector<std::pair<clap_id, double>> pendingParams;
+
     // event scratch for process() (typed storage; header pointers are derived per call)
     std::vector<float const*> inChStorage; // keeps the input channel-pointer array alive during process()
     std::vector<clap_event_note_t> noteEvents;
     std::vector<clap_event_midi_t> midiEvents;
+    std::vector<clap_event_param_value_t> paramEvents;
     juce::AudioBuffer<float> scratch { 2, 0 };
     juce::int64 steady = 0;
 };
@@ -136,10 +154,45 @@ struct Host
         host.vendor = "Synth.is";
         host.url = "https://synth.is";
         host.version = "0";
-        host.get_extension = [] (const clap_host_t*, const char*) -> const void* { return nullptr; };
+        // clap.webview host side: the guest pushes binary frames to the device's page sink (the rack
+        // device overlay's WclapEngineView). Same shape as WclapEngine's host extension.
+        host.get_extension = [] (const clap_host_t* h, const char* id) -> const void*
+        {
+            if (id != nullptr && std::strcmp (id, CLAP_EXT_WEBVIEW) == 0)
+            {
+                static const clap_host_webview_t ext {
+                    [] (const clap_host_t* hh, const void* buf, uint32_t size) -> bool
+                    {
+                        auto* d = static_cast<Device*> (hh->host_data);
+                        const juce::SpinLock::ScopedLockType l (d->sinkLock);
+                        if (! d->toPage) return false;   // fail while no page is open, per the extension
+                        d->toPage (buf, size);
+                        return true;
+                    } };
+                return &ext;
+            }
+            (void) h;
+            return nullptr;
+        };
         host.request_restart = [] (const clap_host_t*) {};
         host.request_process = [] (const clap_host_t*) {};
-        host.request_callback = [] (const clap_host_t*) {};
+        // request_callback makes the guest's page updates timely: without it the guest falls back
+        // to sending from inside process(), on the audio thread. Runs on the message thread; the
+        // alive flag keeps the lambda off a torn-down rack (unload/destruction also run there).
+        host.request_callback = [] (const clap_host_t* h)
+        {
+            auto* d = static_cast<Device*> (h->host_data);
+            if (d->mainThreadWanted.exchange (true)) return;   // one callback in flight is enough
+            auto alive = d->alive;
+            juce::MessageManager::callAsync ([d, alive]
+            {
+                if (*alive && d->plugin != nullptr)
+                {
+                    d->mainThreadWanted = false;
+                    d->plugin->on_main_thread (d->plugin);
+                }
+            });
+        };
     }
 };
 
@@ -149,22 +202,37 @@ struct WclapRack::Impl
 {
     juce::CriticalSection lock;
     bool bridgeHeld = false;
-    std::vector<Device> devices;
+    std::deque<Device> devices; // deque: Device is not movable (atomics/spinlocks) and needs stable addresses (Host holds Device*)
     std::vector<std::unique_ptr<Host>> hosts; // keep the clap_host_t addresses stable
     std::map<juce::String, void*> modules;     // bundleKey -> wclap_open handle
     juce::var rackJson;
+    juce::File rackDir;
     double rate = 48000.0;
     int maxBlock = 512;
     bool hasSource = false;
+    std::shared_ptr<bool> alive = std::make_shared<bool> (true); // guards the request_callback lambda
 
     static void closeModule (void* m) { if (m != nullptr) wclap_close (m); }
 
+    void closeDeviceGui (Device& d)
+    {
+        {
+            const juce::SpinLock::ScopedLockType l (d.sinkLock);
+            d.toPage = nullptr;
+        }
+        if (d.guiCreated && d.gui != nullptr && d.plugin != nullptr)
+            d.gui->destroy (d.plugin);
+        d.guiCreated = false;
+    }
+
     ~Impl()
     {
+        *alive = false; // the request_callback lambdas must not touch devices after this
         // order matters: wclap_global_deinit ABORTS while a WCLAP is still open, so plugins are
         // destroyed and modules closed BEFORE the bridge refcount is released
         for (auto& d : devices)
         {
+            closeDeviceGui (d);
             if (d.plugin != nullptr)
             {
                 d.plugin->stop_processing (d.plugin);
@@ -242,6 +310,19 @@ struct WclapRack::Impl
         d.state = (const clap_plugin_state_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_STATE);
         d.params = (const clap_plugin_params_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_PARAMS);
         d.latencyExt = (const clap_plugin_latency_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_LATENCY);
+        d.gui = (const clap_plugin_gui_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_GUI);
+        d.webview = (const clap_plugin_webview_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_WEBVIEW);
+        d.alive = alive;
+        // display name from the factory descriptor (the rack UI shows this, not the raw id)
+        for (uint32_t di = 0; di < factory->get_plugin_count (factory); ++di)
+        {
+            const auto* desc = factory->get_plugin_descriptor (factory, di);
+            if (desc != nullptr && d.pluginId == juce::String::fromUTF8 (desc->id))
+            {
+                d.name = juce::String::fromUTF8 (desc->name);
+                break;
+            }
+        }
         if (const auto* ports = (const clap_plugin_audio_ports_t*) d.plugin->get_extension (d.plugin, CLAP_EXT_AUDIO_PORTS))
         {
             const auto nIn = ports->count (d.plugin, true);
@@ -366,6 +447,7 @@ WclapRack::LoadResult WclapRack::load (const juce::File& rackDir, const juce::Fi
     if (! rack.isObject() || ! manifest.isObject()) { r.detail = "rack.json / MANIFEST.json not objects"; return r; }
     if (rack["format"].toString() != "wclap-rack") { r.detail = "rack.format is not wclap-rack"; return r; }
     s.rackJson = rack;
+    s.rackDir = rackDir;
     rackName_ = rack["name"].toString();
 
     // sha256-verify each bundle's module.wasm against the MANIFEST before opening
@@ -389,7 +471,6 @@ WclapRack::LoadResult WclapRack::load (const juce::File& rackDir, const juce::Fi
         for (const auto& d : *rack["devices"].getArray())
             plan.emplace_back (d, false);
 
-    s.devices.reserve (plan.size()); // stable addresses: Host holds Device*
     for (auto& [devVar, isSource] : plan)
     {
         s.devices.emplace_back();
@@ -403,7 +484,8 @@ WclapRack::LoadResult WclapRack::load (const juce::File& rackDir, const juce::Fi
         void* module = s.openBundle (d.bundleKey, bundleDir, dataDir.getChildFile (d.bundleKey), why);
         if (module == nullptr) { r.detail = why; return r; }
         if (! s.createDevice (d, module, devVar, why)) { r.detail = why; return r; }
-        deviceNames_.push_back (d.pluginId);
+        deviceNames_.push_back (d.name.isNotEmpty() ? d.name : d.pluginId);
+        deviceIds_.push_back (d.pluginId);
         deviceSource_.push_back (isSource);
         deviceBypassed_.push_back (d.bypassed);
     }
@@ -415,6 +497,7 @@ WclapRack::LoadResult WclapRack::load (const juce::File& rackDir, const juce::Fi
             latencySum_ += d.latency;
 
     loaded_ = true;
+    generation_.fetch_add (1);
     r.ok = true;
     r.numDevices = (int) s.devices.size();
     r.hasSource = s.hasSource;
@@ -428,6 +511,8 @@ bool WclapRack::reactivate (double sampleRate, int maxBlock)
     juce::MemoryBlock state;
     const bool had = saveState (state);
     const juce::ScopedLock sl (impl_->lock);
+    for (auto& d : impl_->devices) impl_->closeDeviceGui (d); // guest instances are re-created below
+    generation_.fetch_add (1);
     impl_->rate = sampleRate;
     impl_->maxBlock = std::max (64, maxBlock);
     for (auto& d : impl_->devices)
@@ -452,6 +537,7 @@ void WclapRack::unload()
     // destroy plugins and close modules BEFORE releasing the bridge (deinit aborts otherwise)
     for (auto& d : s.devices)
     {
+        s.closeDeviceGui (d);
         if (d.plugin != nullptr)
         {
             d.plugin->stop_processing (d.plugin);
@@ -466,9 +552,12 @@ void WclapRack::unload()
     s.modules.clear();
     if (s.bridgeHeld) { wclapBridgeRelease(); s.bridgeHeld = false; }
     impl_->rackJson = juce::var();
+    impl_->rackDir = juce::File();
     loaded_ = false;
+    generation_.fetch_add (1);
     rackName_.clear();
     deviceNames_.clear();
+    deviceIds_.clear();
     deviceSource_.clear();
     deviceBypassed_.clear();
     latencySum_ = 0;
@@ -486,6 +575,36 @@ void WclapRack::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& mid
 
     const int frames = buffer.getNumSamples();
     auto* src = s.hasSource && ! s.devices.empty() ? &s.devices[0] : nullptr;
+
+    // Flush queued param sets (queueParam, message or audio thread) into per-device PARAM_VALUE
+    // events at time 0 of this block. Drained here, under the rack lock, so a queueParam racing
+    // this call lands in the next block instead of being lost mid-flight.
+    for (auto& d : s.devices)
+    {
+        std::vector<std::pair<clap_id, double>> pend;
+        {
+            const juce::SpinLock::ScopedLockType l (d.paramLock);
+            pend.swap (d.pendingParams);
+        }
+        d.paramEvents.clear();
+        for (const auto& [pid, v] : pend)
+        {
+            clap_event_param_value_t e {};
+            e.header.size = sizeof e;
+            e.header.time = 0;
+            e.header.type = CLAP_EVENT_PARAM_VALUE;
+            e.param_id = pid;
+            e.value = v;
+            e.note_id = -1;
+            e.port_index = -1;
+            e.channel = -1;
+            d.paramEvents.push_back (e);
+        }
+    }
+    auto paramEvs = [] (Device& d, std::vector<clap_event_header_t*>& out)
+    {
+        for (auto& e : d.paramEvents) out.push_back (&e.header);
+    };
 
     // The source renders from MIDI events (no audio input); effects then process its output.
     if (src != nullptr)
@@ -524,6 +643,7 @@ void WclapRack::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& mid
         std::vector<clap_event_header_t*> evs;
         for (auto& e : src->noteEvents) evs.push_back (&e.header);
         for (auto& e : src->midiEvents) evs.push_back (&e.header);
+        paramEvs (*src, evs);
         // sort by time (events from a MidiBuffer are already ordered, but keep the contract)
         std::stable_sort (evs.begin(), evs.end(),
                           [] (const clap_event_header_t* a, const clap_event_header_t* b) { return a->time < b->time; });
@@ -545,7 +665,9 @@ void WclapRack::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& mid
     for (auto& d : s.devices)
     {
         if (d.isSource || d.bypassed) continue;
-        s.runDevice (d, curL, curR, nextL, nextR, frames, {});
+        std::vector<clap_event_header_t*> evs;
+        paramEvs (d, evs);
+        s.runDevice (d, curL, curR, nextL, nextR, frames, evs);
         std::swap (curL, nextL);
         std::swap (curR, nextR);
     }
@@ -620,6 +742,16 @@ juce::String WclapRack::deviceName (int index) const
 {
     return (index >= 0 && (size_t) index < deviceNames_.size()) ? deviceNames_[(size_t) index] : juce::String();
 }
+juce::String WclapRack::devicePluginId (int index) const
+{
+    return (index >= 0 && (size_t) index < deviceIds_.size()) ? deviceIds_[(size_t) index] : juce::String();
+}
+juce::File WclapRack::deviceBundleDir (int index) const
+{
+    const juce::ScopedLock sl (impl_->lock);
+    if (! loaded_ || index < 0 || (size_t) index >= impl_->devices.size()) return {};
+    return impl_->rackDir.getChildFile ("bundles").getChildFile (impl_->devices[(size_t) index].bundleKey);
+}
 bool WclapRack::deviceIsSource (int index) const
 {
     return (index >= 0 && (size_t) index < deviceSource_.size()) && deviceSource_[(size_t) index];
@@ -627,6 +759,124 @@ bool WclapRack::deviceIsSource (int index) const
 bool WclapRack::deviceBypassed (int index) const
 {
     return (index >= 0 && (size_t) index < deviceBypassed_.size()) && deviceBypassed_[(size_t) index];
+}
+
+// ── per-device parameters ────────────────────────────────────────────────────────────────────────────
+
+int WclapRack::numParams (int device)
+{
+    const juce::ScopedLock sl (impl_->lock);
+    if (! loaded_ || device < 0 || (size_t) device >= impl_->devices.size()) return -1;
+    auto& d = impl_->devices[(size_t) device];
+    return d.params != nullptr ? (int) d.params->count (d.plugin) : -1;
+}
+
+bool WclapRack::paramInfo (int device, int paramIndex, ParamInfo& out)
+{
+    const juce::ScopedLock sl (impl_->lock);
+    if (! loaded_ || device < 0 || (size_t) device >= impl_->devices.size()) return false;
+    auto& d = impl_->devices[(size_t) device];
+    if (d.params == nullptr) return false;
+    clap_param_info_t info {};
+    if (! d.params->get_info (d.plugin, (uint32_t) paramIndex, &info)) return false;
+    out.id = info.id;
+    out.name = juce::String::fromUTF8 (info.name);
+    out.minValue = info.min_value;
+    out.maxValue = info.max_value;
+    out.defaultValue = info.default_value;
+    out.hidden = (info.flags & CLAP_PARAM_IS_HIDDEN) != 0;
+    out.readOnly = (info.flags & CLAP_PARAM_IS_READONLY) != 0;
+    out.stepped = (info.flags & CLAP_PARAM_IS_STEPPED) != 0;
+    return true;
+}
+
+bool WclapRack::paramValue (int device, juce::uint32 id, double& out)
+{
+    const juce::ScopedLock sl (impl_->lock);
+    if (! loaded_ || device < 0 || (size_t) device >= impl_->devices.size()) return false;
+    auto& d = impl_->devices[(size_t) device];
+    return d.params != nullptr && d.params->get_value (d.plugin, (clap_id) id, &out);
+}
+
+void WclapRack::queueParam (int device, juce::uint32 id, double value)
+{
+    // Try-lock: called from the audio thread (MIDI CC mapping), and behind a load/unload the queued
+    // value is moot anyway — dropping beats waiting on the message thread.
+    juce::ScopedTryLock tl (impl_->lock);
+    if (! tl.isLocked() || ! loaded_ || device < 0 || (size_t) device >= impl_->devices.size()) return;
+    auto& d = impl_->devices[(size_t) device];
+    const juce::SpinLock::ScopedLockType l (d.paramLock);
+    d.pendingParams.emplace_back ((clap_id) id, value);
+}
+
+// ── one device's own editor page (rack device overlay) ──────────────────────────────────────────────
+
+WclapRack::GuiOpenResult WclapRack::guiOpen (int device, PageSink toPage)
+{
+    GuiOpenResult r;
+    const juce::ScopedLock sl (impl_->lock);
+    auto& s = *impl_;
+    if (! loaded_ || device < 0 || (size_t) device >= s.devices.size())
+    { r.detail = "no such device / rack not loaded"; return r; }
+    auto& d = s.devices[(size_t) device];
+    if (d.gui == nullptr || d.webview == nullptr) { r.detail = "the guest has no clap.gui / clap.webview"; return r; }
+    if (d.guiCreated) { d.gui->destroy (d.plugin); d.guiCreated = false; }
+    {
+        const juce::SpinLock::ScopedLockType l (d.sinkLock);
+        d.toPage = nullptr;
+    }
+
+    // get_uri before anything else: clap.webview says the host must call it before messages flow.
+    char uri[1024] = {};
+    const auto n = d.webview->get_uri (d.plugin, uri, (uint32_t) sizeof (uri));
+    if (n <= 0 || n > (int32_t) sizeof (uri)) { r.detail = "get_uri failed (" + juce::String (n) + ")"; return r; }
+    r.uri = juce::String::fromUTF8 (uri);
+
+    if (! d.gui->is_api_supported (d.plugin, CLAP_WINDOW_API_WEBVIEW, false))
+    { r.detail = "gui api \"webview\" not supported"; return r; }
+
+    {
+        const juce::SpinLock::ScopedLockType l (d.sinkLock);
+        d.toPage = std::move (toPage);
+    }
+    if (! d.gui->create (d.plugin, CLAP_WINDOW_API_WEBVIEW, false))
+    {
+        const juce::SpinLock::ScopedLockType l (d.sinkLock);
+        d.toPage = nullptr;
+        r.detail = "gui create(webview) failed";
+        return r;
+    }
+    d.guiCreated = true;
+    uint32_t w = 0, h = 0;
+    if (d.gui->get_size (d.plugin, &w, &h)) { r.width = w; r.height = h; }
+    r.ok = true;
+    return r;
+}
+
+void WclapRack::guiClose (int device)
+{
+    const juce::ScopedLock sl (impl_->lock);
+    if (! loaded_ || device < 0 || (size_t) device >= impl_->devices.size()) return;
+    impl_->closeDeviceGui (impl_->devices[(size_t) device]);
+}
+
+bool WclapRack::guiReceive (int device, const void* data, size_t size)
+{
+    // Message thread, like unload: no lock needed against teardown, the bridge serialises the call.
+    if (! loaded_ || device < 0 || (size_t) device >= impl_->devices.size() || size == 0) return false;
+    auto& d = impl_->devices[(size_t) device];
+    if (! d.guiCreated || d.webview == nullptr || d.plugin == nullptr) return false;
+    return d.webview->receive (d.plugin, data, (uint32_t) size);
+}
+
+void WclapRack::guiService()
+{
+    // Message thread, like unload — no lock: the device vector is only mutated on this thread, and
+    // the bridge serialises the guest call itself. Runs due request_callback work for every device.
+    if (! loaded_) return;
+    for (auto& d : impl_->devices)
+        if (d.mainThreadWanted.exchange (false) && d.plugin != nullptr)
+            d.plugin->on_main_thread (d.plugin);
 }
 
 #endif // KROMOSYNTH_HAS_WCLAP

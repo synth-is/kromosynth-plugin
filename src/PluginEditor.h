@@ -338,6 +338,19 @@ private:
     int engineViewFailedGeneration_ = -1;
     void syncEngineView();
     static constexpr int kShellMinWidth = 480;
+
+    /** Rack device overlay: one WCLAP device's OWN editor page taking over the plugin view (the shell's
+        webview gets a zero rectangle while it is up — a native webview over another is invisible), with an
+        X button top-right to close. One device at a time; the shell's rack device lines drive it through
+        the rackOpenDevice / rackCloseDevice native functions. */
+    class RackDeviceGuiHost;   // defined in the .cpp: forwards WclapGuiHost to WclapRack for one device index
+    std::unique_ptr<RackDeviceGuiHost> rackHost_;
+    std::unique_ptr<WclapEngineView> rackView_;
+    std::unique_ptr<juce::TextButton> rackCloseBtn_;
+    int rackViewDevice_ = -1;
+    void openRackDevice (int device);
+    void closeRackDevice();
+    void syncRackDeviceView();
    #endif
 
     void timerCallback() override;

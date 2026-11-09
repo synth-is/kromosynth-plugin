@@ -27,16 +27,18 @@
 #include <functional>
 #include <memory>
 
+#include "WclapGuiHost.h"
+
 // The bridge's process-wide state (wclap_global_init/deinit refcount) is shared by every
 // WCLAP-hosting engine (WclapEngine, WclapRack): init on first acquire, deinit on last release.
 bool wclapBridgeAcquire (juce::String& why);
 void wclapBridgeRelease();
 
-class WclapEngine
+class WclapEngine : public WclapGuiHost
 {
 public:
     WclapEngine();
-    ~WclapEngine();
+    ~WclapEngine() override;
 
     struct LoadResult
     {
@@ -95,28 +97,23 @@ public:
     // docs/WCLAP_ENGINE_UI_2026-10-27.md for why), and relays frames. The page itself is WclapEngineView's.
     //
     // Message thread only, every call. `toPage` may be called from ANY thread (the guest also sends from
-    // inside process()); it must only queue.
-    using PageSink = std::function<void (const void* data, size_t size)>;
-    struct GuiOpenResult
-    {
-        bool ok = false;
-        juce::String detail;
-        juce::String uri;                    ///< start page, e.g. "/ui/index.html"
-        juce::uint32 width = 0, height = 0;  ///< the guest's idea of the editor size, logical pixels
-    };
-    GuiOpenResult guiOpen (PageSink toPage);
-    void guiClose();
+    // inside process()); it must only queue. WclapEngine is a WclapGuiHost, so WclapEngineView can show
+    // this engine's page and one rack DEVICE's page through the same interface.
+    using PageSink = WclapGuiHost::PageSink;
+    using GuiOpenResult = WclapGuiHost::GuiOpenResult;
+    GuiOpenResult guiOpen (PageSink toPage) override;
+    void guiClose() override;
     bool guiIsOpen() const noexcept { return guiOpen_.load(); }
 
     /** page -> engine. One protocol frame, exactly the bytes the page posted. */
-    bool guiReceive (const void* data, size_t size);
+    bool guiReceive (const void* data, size_t size) override;
 
     /** The guest asked for a main-thread callback (request_callback); runs it. Cheap when nothing is due. */
-    void guiService();
+    void guiService() override;
 
     /** Bumped each time a guest instance is created (load, reactivate): a view built for an older one is stale. */
-    int generation() const noexcept { return generation_.load(); }
-    juce::File bundleDir() const;
+    int generation() const noexcept override { return generation_.load(); }
+    juce::File bundleDir() const override;
 
     /** Per-call time limit handed to wclap_global_init, ms. Surge XT's init needs far more than the
         bridge's 2000 ms default. 0 = no limit (and no epoch thread). Overridable for measurement with

@@ -2,27 +2,28 @@
 // Copyright (C) 2026 Björn Þór Jónsson
 // WclapEngineView — shows a hosted WCLAP's OWN editor page inside the plugin editor (synthis-et4.4).
 //
-// The page is the bundle's ui/ (for Surge XT: a 20 MB ui.wasm that draws the real Surge editor into a
-// canvas). It runs in a juce::WebBrowserComponent (WKWebView on macOS) whose resource provider serves the
-// bundle's files, and talks to the engine through clap.webview, carried by WclapEngine::guiOpen /
-// guiReceive. Nothing in the bundle and nothing in the bridge is changed: the page speaks
+// The host is any WclapGuiHost: a whole WclapEngine, or one device of a WclapRack (via a small
+// forwarding adapter in the editor). The page is the bundle's ui/ (for Surge XT: a 20 MB ui.wasm that
+// draws the real Surge editor into a canvas). It runs in a juce::WebBrowserComponent (WKWebView on
+// macOS) whose resource provider serves the bundle's files, and talks to the host through
+// clap.webview, carried by WclapGuiHost::guiOpen / guiReceive. Nothing in the bundle and nothing in
+// the bridge is changed: the page speaks
 // `window.parent.postMessage(ArrayBuffer)` out and `message` events in, and in a top-level webview
 // window.parent IS window, so a small script injected before the page (kShim) is the whole adapter:
 //
 //   page -> engine   shim catches postMessage(ArrayBuffer) -> JUCE event "wclapFrame" {b: base64} -> guiReceive
-//   engine -> page   PageSink queues the bytes -> evaluateJavascript(__wclapDeliver([base64...]))
+//   host -> page   PageSink queues the bytes -> evaluateJavascript(__wclapDeliver([base64...]))
 //                    -> MessageEvent{data: ArrayBuffer, source: window}   (webclap-ui.js drops events whose
 //                    source is not window.parent, so `source` must be set; the bridge's own webview-gui
-//                    forgets to and would lose every engine->page frame)
+//                    forgets to and would lose every host->page frame)
 //
-// DISPOSABLE in the way WclapEngine is: when a second hosted engine exists this wants a common shape.
 // Compiled only with KROMOSYNTH_HAS_WCLAP.
 
 #pragma once
 
 #if KROMOSYNTH_HAS_WCLAP
 
-#include "WclapEngine.h"
+#include "WclapGuiHost.h"
 
 #include <juce_gui_extra/juce_gui_extra.h>
 
@@ -33,7 +34,7 @@ class WclapEngineView : public juce::Component,
 {
 public:
     /** Opens the engine's gui and starts loading its page. `ok()` says whether that worked. */
-    explicit WclapEngineView (WclapEngine& engine, std::function<void (const juce::String&)> log);
+    explicit WclapEngineView (WclapGuiHost& engine, std::function<void (const juce::String&)> log);
     ~WclapEngineView() override;
 
     bool ok() const noexcept { return ok_; }
@@ -80,9 +81,9 @@ private:
     void handleAsyncUpdate() override;
     void pageFinished();
 
-    WclapEngine& engine_;
+    WclapGuiHost& engine_;
     std::function<void (const juce::String&)> log_;
-    WclapEngine::GuiOpenResult gui_;
+    WclapGuiHost::GuiOpenResult gui_;
     bool ok_ = false;
     juce::String problem_;
     int generation_ = 0;

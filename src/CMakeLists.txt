@@ -261,6 +261,7 @@ endif()
 
 if(SYNTHIS_WCLAP_HOST)
     target_sources(KromosynthPlugin PRIVATE
+        WclapGuiHost.h
         WclapEngine.cpp
         WclapEngine.h
         WclapEngineView.cpp

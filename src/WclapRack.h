@@ -31,6 +31,8 @@
 #include <memory>
 #include <vector>
 
+#include "WclapGuiHost.h"
+
 class WclapRack
 {
 public:
@@ -64,7 +66,9 @@ public:
     bool loadState (const void* data, size_t size);
 
     int numDevices() const noexcept { return (int) deviceNames_.size(); }
-    juce::String deviceName (int index) const;
+    juce::String deviceName (int index) const;        ///< the guest's display name (descriptor), fallback plugin id
+    juce::String devicePluginId (int index) const;
+    juce::File deviceBundleDir (int index) const;      ///< bundles/<key>/ — the device view serves its ui/ from here
     bool deviceIsSource (int index) const;
     bool deviceBypassed (int index) const;
 
@@ -73,12 +77,43 @@ public:
 
     juce::String rackName() const { return rackName_; }
 
+    // ── per-device parameters (editor sliders, MIDI CC mapping, host automation later) ──────────────
+    struct ParamInfo
+    {
+        juce::uint32 id = 0;
+        juce::String name;
+        double minValue = 0, maxValue = 1, defaultValue = 0;
+        bool hidden = false, readOnly = false, stepped = false;
+    };
+    /** Message thread (takes the rack lock). -1 when the device has no clap.params. */
+    int numParams (int device);
+    bool paramInfo (int device, int paramIndex, ParamInfo& out);
+    bool paramValue (int device, juce::uint32 id, double& out);
+    /** Message OR audio thread; delivered as CLAP_EVENT_PARAM_VALUE at the start of the next process(). */
+    void queueParam (int device, juce::uint32 id, double value);
+
+    // ── one device's own editor page (rack device overlay) ───────────────────────────────────────────
+    // Same clap.webview relay as WclapEngine's gui (see WclapEngine.h): the guest's ui/ page talks to
+    // the device through WclapGuiHost, and WclapEngineView renders the page. Message thread only,
+    // except the PageSink, which may be called from the audio thread and must only queue.
+    using PageSink = WclapGuiHost::PageSink;
+    using GuiOpenResult = WclapGuiHost::GuiOpenResult;
+    GuiOpenResult guiOpen (int device, PageSink toPage);
+    void guiClose (int device);
+    bool guiReceive (int device, const void* data, size_t size);
+    /** Runs due guest main-thread callbacks for every device. Cheap when nothing is due. */
+    void guiService();
+    /** Bumped on load / unload / reactivate: a view built for an older generation is stale. */
+    int generation() const noexcept { return generation_.load(); }
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     std::atomic<bool> loaded_ { false };
+    std::atomic<int> generation_ { 0 };
     juce::String rackName_;
     std::vector<juce::String> deviceNames_;
+    std::vector<juce::String> deviceIds_;
     std::vector<bool> deviceSource_, deviceBypassed_;
     uint32_t latencySum_ = 0;
 };

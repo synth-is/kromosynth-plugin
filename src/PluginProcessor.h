@@ -395,6 +395,55 @@ public:
     {
         return active_ == Active::wclap ? wclap_.get() : nullptr;
     }
+
+    /** The loaded rack, or nullptr. Editor + native functions only (message thread). */
+    WclapRack* wclapRack() const noexcept
+    {
+        return active_ == Active::wclapRack ? wclapRack_.get() : nullptr;
+    }
+
+    // ── rack device MIDI CC mapping (rack device lines in the shell) ────────────────────────────────
+    //
+    // Parallel to the macro CC table (synthis-cda.1), but keyed by CC and pointing at a rack
+    // (device, param) pair, because rack device params are dynamic and do not fit the fixed
+    // kNumCcTargets slots. Audio thread reads only the atomics; the message thread binds.
+    static constexpr int kMaxRackCcMappings = 64;
+
+    struct RackCcMapping
+    {
+        std::atomic<bool> mapped { false };
+        std::atomic<int> ccNumber { -1 }, channel { -1 };
+        std::atomic<int> device { -1 };
+        std::atomic<juce::uint32> paramId { 0 };
+        // raw param range captured at bind time, so the audio thread never asks the guest
+        std::atomic<float> minValue { 0.0f }, maxValue { 1.0f };
+        std::atomic<bool> armed { false };   // learn in progress for this slot
+    };
+    std::array<RackCcMapping, kMaxRackCcMappings> rackCc_ {};
+    std::atomic<int> rackCcLearnSlot_ { -1 }; // single-slot learn hand-off, like ccLearnTarget_
+
+    /** Snapshot for the editor's native functions. Message thread. */
+    struct RackCcInfo
+    {
+        bool mapped = false;
+        int ccNumber = -1, channel = -1, device = -1, slot = -1;
+        juce::uint32 paramId = 0;
+        float minValue = 0.0f, maxValue = 1.0f;
+        juce::String deviceName, paramName;
+    };
+    std::vector<RackCcInfo> rackCcMappings() const;
+
+    /** Arms MIDI learn for (device, paramId): the next CC received becomes the mapping.
+        Message thread. Returns false when the rack is not loaded or the param does not exist. */
+    bool rackLearnCc (int device, juce::uint32 paramId);
+    /** The slot currently being learned, or -1. Message thread. */
+    int rackCcLearnSlot() const noexcept { return rackCcLearnSlot_.load (std::memory_order_acquire); }
+    /** Removes the mapping for (ccNumber, channel). Message thread. */
+    bool rackClearCc (int ccNumber, int channel);
+    /** Editor: set a rack device param now (same path as a mapped CC). Message thread. */
+    void rackSetParam (int device, juce::uint32 paramId, double value);
+    /** Audio thread: route + consume mapped CCs, and capture the learned CC. */
+    void applyRackCcMappings (juce::MidiBuffer& midiMessages) noexcept;
    #endif
 
     /** What is loaded now. An empty id means the compiled-in default. */
