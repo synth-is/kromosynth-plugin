@@ -106,6 +106,13 @@ namespace
 {
 constexpr int kSettleFrames = 512; // as WclapEngine
 
+// Fixed per-block capacities (see WclapRack.h): process() fills storage reserved at load and drops,
+// rather than grows, past these. 1024 note/MIDI events in one block is far beyond any real MIDI
+// stream (a dense 16-channel CC sweep is ~100); 512 queued parameter sets covers a CC-mapped knob
+// moved through all 128 values four times over between two blocks.
+constexpr size_t kMaxEventsPerBlock = 1024;
+constexpr size_t kMaxPendingParams = 512;
+
 struct Mem { juce::MemoryBlock* out = nullptr; const char* in = nullptr; size_t size = 0, rd = 0; };
 
 struct Device
@@ -130,18 +137,33 @@ struct Device
     std::atomic<bool> mainThreadWanted { false };
     std::shared_ptr<bool> alive;            // Impl-level: cleared when the rack is torn down
 
-    // queued param sets, flushed as PARAM_VALUE events at the start of the next process()
+    // queued param sets (message or audio thread), flushed as PARAM_VALUE events at the start of the
+    // next process(). A fixed array, not a vector: the audio thread may queue (MIDI CC mapping) and
+    // process() drains, and neither may allocate.
     juce::SpinLock paramLock;
-    std::vector<std::pair<clap_id, double>> pendingParams;
+    std::array<std::pair<clap_id, double>, kMaxPendingParams> pendingParams {};
+    size_t pendingCount = 0;
 
-    // event scratch for process() (typed storage; header pointers are derived per call)
-    std::vector<float const*> inChStorage; // keeps the input channel-pointer array alive during process()
+    // per-block storage for process(), sized once in createDevice() (message thread) and only
+    // cleared and refilled within its capacity on the audio thread, so it never reallocates
+    std::vector<const float*> inPtrs;  // one entry per input channel (clap.audio-ports)
+    std::vector<float*> outPtrs;       // one entry per output channel
     std::vector<clap_event_note_t> noteEvents;
     std::vector<clap_event_midi_t> midiEvents;
     std::vector<clap_event_param_value_t> paramEvents;
+    std::vector<clap_event_header_t*> evPtrs; // this block's input events, in time order
     juce::AudioBuffer<float> scratch { 2, 0 };
     juce::int64 steady = 0;
 };
+
+// push_back that never reallocates: false (and nothing added) when the reserved capacity is full.
+template <typename V, typename T>
+bool pushWithinCapacity (V& v, const T& value) noexcept
+{
+    if (v.size() >= v.capacity()) return false;
+    v.push_back (value); // size < capacity: the standard guarantees no reallocation
+    return true;
+}
 
 struct Host
 {
@@ -211,8 +233,106 @@ struct WclapRack::Impl
     int maxBlock = 512;
     bool hasSource = false;
     std::shared_ptr<bool> alive = std::make_shared<bool> (true); // guards the request_callback lambda
+    juce::AudioBuffer<float> chain { 2, 0 }; // the effects' ping-pong buffer, (2, maxBlock), sized off the audio thread
+    std::atomic<uint32_t> dropped { 0 };     // events/param sets dropped at the fixed capacities
 
     static void closeModule (void* m) { if (m != nullptr) wclap_close (m); }
+
+    // Message thread (clap.latency get is [main-thread & active]). Re-reads every device's latency,
+    // which a guest may change on activate or state load, and sums the ones not bypassed.
+    uint32_t sumLatency()
+    {
+        uint32_t sum = 0;
+        for (auto& d : devices)
+        {
+            if (d.plugin != nullptr && d.latencyExt != nullptr) d.latency = d.latencyExt->get (d.plugin);
+            if (! d.bypassed) sum += d.latency;
+        }
+        return sum;
+    }
+
+    // Audio thread. Moves the queued param sets into this block's PARAM_VALUE events.
+    void drainParams (Device& d) noexcept
+    {
+        d.paramEvents.clear();
+        const juce::SpinLock::ScopedLockType l (d.paramLock);
+        for (size_t i = 0; i < d.pendingCount; ++i)
+        {
+            clap_event_param_value_t e {};
+            e.header.size = sizeof e;
+            e.header.time = 0;
+            e.header.type = CLAP_EVENT_PARAM_VALUE;
+            e.param_id = d.pendingParams[i].first;
+            e.value = d.pendingParams[i].second;
+            e.note_id = -1;
+            e.port_index = -1;
+            e.channel = -1;
+            if (! pushWithinCapacity (d.paramEvents, e)) dropped.fetch_add (1, std::memory_order_relaxed);
+        }
+        d.pendingCount = 0;
+    }
+
+    // Audio thread. The source's input events for the chunk [start, start + n) of a host block of
+    // `total` frames: the param sets first (time 0 of the first chunk), then the MIDI in buffer order,
+    // which is time order, so no sort (std::stable_sort allocates). Read straight from the MIDI
+    // metadata: constructing a juce::MidiMessage allocates for long (sysex) messages.
+    void buildSourceEvents (Device& d, const juce::MidiBuffer& midi, int start, int n, int total, bool first) noexcept
+    {
+        d.noteEvents.clear();
+        d.midiEvents.clear();
+        d.evPtrs.clear();
+        if (first)
+            for (auto& e : d.paramEvents)
+                if (! pushWithinCapacity (d.evPtrs, &e.header)) dropped.fetch_add (1, std::memory_order_relaxed);
+
+        for (const auto meta : midi)
+        {
+            // events past the end of the host block land in its last frame (as before chunking)
+            const int pos = std::min (total - 1, std::max (0, meta.samplePosition));
+            if (pos < start || pos >= start + n) continue;
+            const auto* raw = meta.data;
+            const int size = meta.numBytes;
+            if (size < 1) continue;
+            const int status = raw[0] & 0xF0;
+            const auto t = (uint32_t) (pos - start);
+            if ((status == 0x90 || status == 0x80) && size >= 3)
+            {
+                if (d.noteEvents.size() >= d.noteEvents.capacity() || d.evPtrs.size() >= d.evPtrs.capacity())
+                {
+                    dropped.fetch_add (1, std::memory_order_relaxed);
+                    continue;
+                }
+                const bool on = status == 0x90 && raw[2] > 0; // note-on with velocity 0 is a note-off
+                clap_event_note_t e {};
+                e.header.size = sizeof e;
+                e.header.time = t;
+                e.header.type = on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
+                e.note_id = -1;
+                e.port_index = 0;
+                e.channel = (int16_t) (raw[0] & 0x0F); // CLAP channels are 0-15 (juce getChannel() is 1-16)
+                e.key = (int16_t) raw[1];
+                e.velocity = on ? (double) (raw[2] * (1.0f / 127.0f)) : 0.0; // as juce getFloatVelocity()
+                d.noteEvents.push_back (e);                // within capacity (checked above)
+                d.evPtrs.push_back (&d.noteEvents.back().header); // stable: noteEvents never reallocates
+            }
+            else if (size <= 3 && status != 0xF0)
+            {
+                if (d.midiEvents.size() >= d.midiEvents.capacity() || d.evPtrs.size() >= d.evPtrs.capacity())
+                {
+                    dropped.fetch_add (1, std::memory_order_relaxed);
+                    continue;
+                }
+                clap_event_midi_t e {};
+                e.header.size = sizeof e;
+                e.header.time = t;
+                e.header.type = CLAP_EVENT_MIDI;
+                e.port_index = 0;
+                std::memcpy (e.data, raw, std::min (sizeof e.data, (size_t) size));
+                d.midiEvents.push_back (e);
+                d.evPtrs.push_back (&d.midiEvents.back().header);
+            }
+        }
+    }
 
     void closeDeviceGui (Device& d)
     {
@@ -331,6 +451,13 @@ struct WclapRack::Impl
             if (nIn > 0 && ports->get (d.plugin, 0, true, &info)) d.inChannels = info.channel_count;
             if (nOut > 0 && ports->get (d.plugin, 0, false, &info)) d.outChannels = info.channel_count;
         }
+        // all per-block storage, once, here on the message thread (process() never grows it)
+        d.inPtrs.assign (d.inChannels, nullptr);
+        d.outPtrs.assign (d.outChannels, nullptr);
+        d.noteEvents.reserve (kMaxEventsPerBlock);
+        d.midiEvents.reserve (kMaxEventsPerBlock);
+        d.paramEvents.reserve (kMaxPendingParams);
+        d.evPtrs.reserve (kMaxEventsPerBlock + kMaxPendingParams);
         d.plugin->start_processing (d.plugin);
         applyParams (d, devVar["params"], why);
         d.latency = d.latencyExt != nullptr ? d.latencyExt->get (d.plugin) : 0;
@@ -375,28 +502,27 @@ struct WclapRack::Impl
         d.steady += frames;
     }
 
-    // One process() chunk of one device: in -> out (separate buffers; in-place is not assumed).
+    // One process() chunk of one device: in -> out (separate buffers; in-place is not assumed). The
+    // channel-pointer arrays are the device's own, sized at create: no allocation here. Channels past
+    // the second all point at the left buffer, as before.
     void runDevice (Device& d, const float* inL, const float* inR, float* outL, float* outR, int frames,
-                    const std::vector<clap_event_header_t*>& events)
+                    const std::vector<clap_event_header_t*>& events) noexcept
     {
-        const uint32_t nIn = d.inChannels, nOut = d.outChannels;
         clap_audio_buffer_t in {};
         clap_audio_buffer_t* inPtr = nullptr;
-        if (inL != nullptr && nIn > 0)
+        if (inL != nullptr && ! d.inPtrs.empty())
         {
-            std::vector<const float*> inCh (nIn, inL);
-            if (nIn > 1) inCh[1] = inR;
-            in.channel_count = nIn;
-            in.data32 = const_cast<float**> (inCh.data());
+            std::fill (d.inPtrs.begin(), d.inPtrs.end(), inL);
+            if (d.inPtrs.size() > 1) d.inPtrs[1] = inR;
+            in.channel_count = (uint32_t) d.inPtrs.size();
+            in.data32 = const_cast<float**> (d.inPtrs.data());
             inPtr = &in;
-            d.inChStorage = std::move (inCh); // keep the array alive for the call
-            in.data32 = const_cast<float**> (d.inChStorage.data());
         }
         clap_audio_buffer_t out {};
-        std::vector<float*> outCh (nOut, outL);
-        if (nOut > 1) outCh[1] = outR;
-        out.channel_count = nOut;
-        out.data32 = outCh.data();
+        std::fill (d.outPtrs.begin(), d.outPtrs.end(), outL);
+        if (d.outPtrs.size() > 1) d.outPtrs[1] = outR;
+        out.channel_count = (uint32_t) d.outPtrs.size();
+        out.data32 = d.outPtrs.data();
         clap_input_events_t inEv { (void*) &events,
             [] (const clap_input_events_t* x) -> uint32_t { return (uint32_t) ((std::vector<clap_event_header_t*>*) x->ctx)->size(); },
             [] (const clap_input_events_t* x, uint32_t i) -> const clap_event_header_t*
@@ -434,6 +560,8 @@ WclapRack::LoadResult WclapRack::load (const juce::File& rackDir, const juce::Fi
     }
     s.rate = sampleRate;
     s.maxBlock = std::max (64, maxBlock);
+    s.chain.setSize (2, s.maxBlock);
+    s.dropped = 0;
 
     const auto rackFile = rackDir.getChildFile ("rack.json");
     const auto manifestFile = rackDir.getChildFile ("MANIFEST.json");
@@ -491,10 +619,7 @@ WclapRack::LoadResult WclapRack::load (const juce::File& rackDir, const juce::Fi
     }
 
     s.hasSource = rack["source"].isObject();
-    latencySum_ = 0;
-    for (const auto& d : s.devices)
-        if (! d.bypassed)
-            latencySum_ += d.latency;
+    latencySum_ = s.sumLatency();
 
     loaded_ = true;
     generation_.fetch_add (1);
@@ -515,6 +640,7 @@ bool WclapRack::reactivate (double sampleRate, int maxBlock)
     generation_.fetch_add (1);
     impl_->rate = sampleRate;
     impl_->maxBlock = std::max (64, maxBlock);
+    impl_->chain.setSize (2, impl_->maxBlock);
     for (auto& d : impl_->devices)
     {
         if (d.plugin == nullptr) continue;
@@ -527,6 +653,7 @@ bool WclapRack::reactivate (double sampleRate, int maxBlock)
         impl_->renderSilence (d, kSettleFrames);
     }
     if (had && state.getSize() > 0) loadState (state.getData(), state.getSize());
+    latencySum_ = impl_->sumLatency(); // a guest may report a different latency at a new rate
     return true;
 }
 
@@ -573,110 +700,66 @@ void WclapRack::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& mid
     juce::ScopedTryLock tl (s.lock);
     if (! tl.isLocked()) { buffer.clear(); return; }
 
-    const int frames = buffer.getNumSamples();
+    // No allocation or free below this line (synthis-uhm.19): every container used here was sized
+    // on the message thread, and pushWithinCapacity drops rather than grows.
+    const int total = buffer.getNumSamples();
+    if (total <= 0 || buffer.getNumChannels() < 1) return;
     auto* src = s.hasSource && ! s.devices.empty() ? &s.devices[0] : nullptr;
 
     // Flush queued param sets (queueParam, message or audio thread) into per-device PARAM_VALUE
     // events at time 0 of this block. Drained here, under the rack lock, so a queueParam racing
     // this call lands in the next block instead of being lost mid-flight.
     for (auto& d : s.devices)
-    {
-        std::vector<std::pair<clap_id, double>> pend;
-        {
-            const juce::SpinLock::ScopedLockType l (d.paramLock);
-            pend.swap (d.pendingParams);
-        }
-        d.paramEvents.clear();
-        for (const auto& [pid, v] : pend)
-        {
-            clap_event_param_value_t e {};
-            e.header.size = sizeof e;
-            e.header.time = 0;
-            e.header.type = CLAP_EVENT_PARAM_VALUE;
-            e.param_id = pid;
-            e.value = v;
-            e.note_id = -1;
-            e.port_index = -1;
-            e.channel = -1;
-            d.paramEvents.push_back (e);
-        }
-    }
-    auto paramEvs = [] (Device& d, std::vector<clap_event_header_t*>& out)
-    {
-        for (auto& e : d.paramEvents) out.push_back (&e.header);
-    };
+        s.drainParams (d);
 
-    // The source renders from MIDI events (no audio input); effects then process its output.
-    if (src != nullptr)
-    {
-        buffer.clear();
-        src->noteEvents.clear();
-        src->midiEvents.clear();
-        for (const auto& m : midi)
-        {
-            const auto msg = m.getMessage();
-            const auto t = (uint32_t) std::min<juce::int64> (frames - 1, std::max<juce::int64> (0, m.samplePosition));
-            if (msg.isNoteOnOrOff())
-            {
-                clap_event_note_t e {};
-                e.header.size = sizeof e;
-                e.header.time = t;
-                e.header.type = msg.isNoteOn() ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
-                e.note_id = -1;
-                e.port_index = 0;
-                e.channel = (int16_t) msg.getChannel();
-                e.key = (int16_t) msg.getNoteNumber();
-                e.velocity = msg.isNoteOn() ? msg.getFloatVelocity() : 0.0;
-                src->noteEvents.push_back (e);
-            }
-            else if (msg.getRawDataSize() >= 1 && msg.getRawDataSize() <= 3 && (msg.getRawData()[0] & 0xF0) != 0xF0)
-            {
-                clap_event_midi_t e {};
-                e.header.size = sizeof e;
-                e.header.time = t;
-                e.header.type = CLAP_EVENT_MIDI;
-                e.port_index = 0;
-                std::memcpy (e.data, msg.getRawData(), std::min (sizeof e.data, (size_t) msg.getRawDataSize()));
-                src->midiEvents.push_back (e);
-            }
-        }
-        std::vector<clap_event_header_t*> evs;
-        for (auto& e : src->noteEvents) evs.push_back (&e.header);
-        for (auto& e : src->midiEvents) evs.push_back (&e.header);
-        paramEvs (*src, evs);
-        // sort by time (events from a MidiBuffer are already ordered, but keep the contract)
-        std::stable_sort (evs.begin(), evs.end(),
-                          [] (const clap_event_header_t* a, const clap_event_header_t* b) { return a->time < b->time; });
-        s.runDevice (*src, nullptr, nullptr, buffer.getWritePointer (0),
-                     buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : buffer.getWritePointer (0),
-                     frames, evs);
-    }
-
+    // The source renders from MIDI events, not audio input. Clear BEFORE taking the write pointers:
+    // juce::AudioBuffer::clear() sets an is-clear flag that only getWritePointer() resets, so the
+    // other order leaves a buffer the host and JUCE treat as silent even after the source wrote it.
+    if (src != nullptr) buffer.clear();
     float* L = buffer.getWritePointer (0);
     float* R = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : L;
-    auto& scratch = s.devices.empty() ? buffer : s.devices.back().scratch;
-    scratch.setSize (2, std::max (frames, 1), false, true, false);
 
-    float* curL = L;
-    float* curR = R;
-    float* nextL = scratch.getWritePointer (0);
-    float* nextR = scratch.getWritePointer (1);
+    // A device may not be handed more frames than it was activated with (activate(rate, 1, maxBlock)):
+    // a host block longer than that runs in maxBlock chunks. Param sets go into the first chunk.
+    for (int start = 0; start < total; start += s.maxBlock)
+    {
+        const int n = std::min (s.maxBlock, total - start);
+        const bool first = start == 0;
 
-    for (auto& d : s.devices)
-    {
-        if (d.isSource || d.bypassed) continue;
-        std::vector<clap_event_header_t*> evs;
-        paramEvs (d, evs);
-        s.runDevice (d, curL, curR, nextL, nextR, frames, evs);
-        std::swap (curL, nextL);
-        std::swap (curR, nextR);
+        if (src != nullptr)
+        {
+            s.buildSourceEvents (*src, midi, start, n, total, first);
+            s.runDevice (*src, nullptr, nullptr, L + start, R + start, n, src->evPtrs);
+        }
+
+        // effects in series, ping-ponging between the host buffer and the rack's chain buffer
+        float* curL = L + start;
+        float* curR = R + start;
+        float* nextL = s.chain.getWritePointer (0);
+        float* nextR = s.chain.getWritePointer (1);
+        for (auto& d : s.devices)
+        {
+            if (d.isSource || d.bypassed) continue;
+            d.evPtrs.clear();
+            if (first)
+                for (auto& e : d.paramEvents)
+                    if (! pushWithinCapacity (d.evPtrs, &e.header)) s.dropped.fetch_add (1, std::memory_order_relaxed);
+            s.runDevice (d, curL, curR, nextL, nextR, n, d.evPtrs);
+            std::swap (curL, nextL);
+            std::swap (curR, nextR);
+        }
+        // copy back if the chain ended in the chain buffer
+        if (curL != L + start)
+        {
+            std::memcpy (L + start, curL, sizeof (float) * (size_t) n);
+            if (R != L) std::memcpy (R + start, curR, sizeof (float) * (size_t) n);
+        }
     }
-    // copy back if the chain swapped into scratch
-    if (curL != L)
-    {
-        std::memcpy (L, curL, sizeof (float) * (size_t) frames);
-        if (R != L) std::memcpy (R, curR, sizeof (float) * (size_t) frames);
-    }
+}
+
+uint32_t WclapRack::droppedEvents() const noexcept
+{
+    return impl_->dropped.load (std::memory_order_relaxed);
 }
 
 bool WclapRack::saveState (juce::MemoryBlock& dest)
@@ -769,6 +852,7 @@ bool WclapRack::loadState (const void* data, size_t size)
               std::memcpy (p, mm->in + mm->rd, k); mm->rd += k; return (int64_t) k; } };
         if (d.state->load (d.plugin, &is)) { impl_->renderSilence (d, kSettleFrames); any = true; }
     }
+    latencySum_ = impl_->sumLatency(); // a loaded patch may change a guest's latency (e.g. lookahead)
     return any;
 }
 
@@ -803,10 +887,9 @@ void WclapRack::setDeviceBypassed (int index, bool bypassed)
     if (d.bypassed == bypassed) return;
     d.bypassed = bypassed;
     deviceBypassed_[(size_t) index] = bypassed;
-    latencySum_ = 0;
-    for (const auto& dd : impl_->devices)
-        if (! dd.bypassed)
-            latencySum_ += dd.latency;
+    // a bypassed device is skipped entirely in process(), so its latency leaves the sum; the
+    // processor passes the new sum to the DAW (KromosynthAudioProcessor::rackSetDeviceBypassed)
+    latencySum_ = impl_->sumLatency();
 }
 
 // ── per-device parameters ────────────────────────────────────────────────────────────────────────────
@@ -854,7 +937,10 @@ void WclapRack::queueParam (int device, juce::uint32 id, double value)
     if (! tl.isLocked() || ! loaded_ || device < 0 || (size_t) device >= impl_->devices.size()) return;
     auto& d = impl_->devices[(size_t) device];
     const juce::SpinLock::ScopedLockType l (d.paramLock);
-    d.pendingParams.emplace_back ((clap_id) id, value);
+    if (d.pendingCount < d.pendingParams.size())
+        d.pendingParams[d.pendingCount++] = { (clap_id) id, value };
+    else
+        impl_->dropped.fetch_add (1, std::memory_order_relaxed); // full until the next process() drains it
 }
 
 // ── one device's own editor page (rack device overlay) ──────────────────────────────────────────────

@@ -17,8 +17,45 @@
 #include <cstring>
 #include <mutex>
 
+#include <atomic>
+#include <new>
+
 extern "C" bool wclapProbeSnapshotStart (void* nsView, int nth, const char* pngPath, int* w, int* h);
 extern "C" int wclapProbeSnapshotState();
+
+// ── allocation counter (rack mode's real-time check) ────────────────────────────────────────────────
+// The probe replaces the global operator new/delete so it can count heap traffic on THIS thread while
+// a flag is up: the rack's process() must neither allocate nor free (synthis-uhm.19). Only C++ new/
+// delete are seen; the guests' Wasm memory is reserved up front by Wasmtime and is not heap traffic.
+namespace allocCount
+{
+thread_local bool counting = false;
+std::atomic<long> news { 0 }, deletes { 0 };
+}
+
+void* operator new (std::size_t n)
+{
+    if (allocCount::counting) allocCount::news.fetch_add (1, std::memory_order_relaxed);
+    if (void* p = std::malloc (n != 0 ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[] (std::size_t n) { return operator new (n); }
+void* operator new (std::size_t n, const std::nothrow_t&) noexcept
+{
+    if (allocCount::counting) allocCount::news.fetch_add (1, std::memory_order_relaxed);
+    return std::malloc (n != 0 ? n : 1);
+}
+void* operator new[] (std::size_t n, const std::nothrow_t& t) noexcept { return operator new (n, t); }
+void operator delete (void* p) noexcept
+{
+    if (p != nullptr && allocCount::counting) allocCount::deletes.fetch_add (1, std::memory_order_relaxed);
+    std::free (p);
+}
+void operator delete[] (void* p) noexcept { operator delete (p); }
+void operator delete (void* p, std::size_t) noexcept { operator delete (p); }
+void operator delete[] (void* p, std::size_t) noexcept { operator delete (p); }
+void operator delete (void* p, const std::nothrow_t&) noexcept { operator delete (p); }
+void operator delete[] (void* p, const std::nothrow_t&) noexcept { operator delete (p); }
 
 namespace
 {
@@ -227,15 +264,89 @@ int runRackProbe (const juce::String& id)
         check ("CHECK_RACK_BYPASS_CLEAR", ! rack->deviceBypassed (2));
     }
 
-    // audio through the whole rack: a note must come out non-silent
+    // latency to the host (synthis-uhm.20): the processor reports the rack's sum after load, and the
+    // editor's bypass path (rackSetDeviceBypassed) updates it as devices leave and rejoin the chain
+    {
+        std::printf ("LATENCY rack=%u processor=%d\n", rack->reportedLatency(), p->getLatencySamples());
+        check ("CHECK_PROCESSOR_REPORTS_RACK_LATENCY", p->getLatencySamples() == (int) rack->reportedLatency());
+        bool followed = true, sawChange = false;
+        for (int i = 0; i < n; ++i)
+        {
+            if (rack->deviceIsSource (i)) continue;
+            const auto before = rack->reportedLatency();
+            p->rackSetDeviceBypassed (i, true);
+            const auto bypassed = rack->reportedLatency();
+            followed = followed && p->getLatencySamples() == (int) bypassed;
+            p->rackSetDeviceBypassed (i, false);
+            followed = followed && p->getLatencySamples() == (int) rack->reportedLatency() && rack->reportedLatency() == before;
+            if (bypassed != before) sawChange = true;
+            std::printf ("LATENCY_BYPASS device=%d on=%u bypassed=%u\n", i, before, bypassed);
+        }
+        check ("CHECK_PROCESSOR_LATENCY_FOLLOWS_BYPASS", followed);
+        std::printf ("LATENCY_BYPASS_CHANGED_SUM=%d\n", sawChange ? 1 : 0);
+    }
+
+    // audio through the whole rack: a note must come out non-silent. The hash of the float bits is a
+    // fingerprint for before/after comparisons of WclapRack changes (same machine, same bundles).
     {
         auto r = play (*p, {60}, 1.0);
         double peak = 0;
+        juce::uint64 h = 1469598103934665603ull; // FNV-1a over the rendered samples
         for (int c = 0; c < r.audio.getNumChannels(); ++c)
             for (int i = 0; i < r.audio.getNumSamples(); ++i)
-                peak = std::max (peak, (double) std::abs (r.audio.getSample (c, i)));
+            {
+                const float x = r.audio.getSample (c, i);
+                peak = std::max (peak, (double) std::abs (x));
+                juce::uint32 bits; std::memcpy (&bits, &x, sizeof bits);
+                for (int k = 0; k < 4; ++k) { h ^= (bits >> (8 * k)) & 0xffu; h *= 1099511628211ull; }
+            }
         std::printf ("RACK_PEAK=%.4f RMS=%.4f\n", peak, rms (r.audio, 0, r.audio.getNumSamples()));
+        std::printf ("RACK_RENDER_HASH=%016llx\n", (unsigned long long) h);
         check ("CHECK_RACK_AUDIO_NON_SILENT", peak > 0.001);
+    }
+
+    // real-time safety (synthis-uhm.19): WclapRack::process() itself, called directly, must neither
+    // allocate nor free -- with notes, a CC-style queued param every block, and a block larger than the
+    // rack was activated with (the rack chunks it instead of handing a guest more than its max).
+    {
+        juce::AudioBuffer<float> blk (2, kBlock);
+        juce::MidiBuffer midi;
+        midi.ensureSize (1024); // the MidiBuffer's own storage, so adding events below never allocates
+        long news = 0, deletes = 0;
+        for (int b = 0; b < 64; ++b)
+        {
+            midi.clear();
+            if (b % 8 == 0) midi.addEvent (juce::MidiMessage::noteOn (1, 60 + b / 8, (juce::uint8) 90), 3);
+            if (b % 8 == 4) midi.addEvent (juce::MidiMessage::noteOff (1, 60 + b / 8), 5);
+            midi.addEvent (juce::MidiMessage::controllerEvent (1, 74, b % 128), 7);
+            if (haveEffectParam) rack->queueParam ((int) firstEffect, firstEffectParam, 0.5);
+            blk.clear();
+            allocCount::news = 0; allocCount::deletes = 0;
+            allocCount::counting = true;
+            rack->process (blk, midi);
+            allocCount::counting = false;
+            news += allocCount::news.load(); deletes += allocCount::deletes.load();
+        }
+        std::printf ("RACK_PROCESS_ALLOCS news=%ld deletes=%ld (64 blocks of %d) dropped=%u\n", news, deletes, kBlock, rack->droppedEvents());
+        check ("CHECK_RACK_PROCESS_NO_ALLOC", news == 0 && deletes == 0);
+    }
+
+    // block size growing past the activation (synthis-uhm.20): prepareToPlay must re-activate the rack
+    // (a fresh generation), and a process() call longer than the rack's max block must still render.
+    {
+        const int genBefore = rack->generation();
+        p->prepareToPlay (kRate, kBlock * 4);
+        std::printf ("RACK_GENERATION before=%d after=%d\n", genBefore, rack->generation());
+        check ("CHECK_RACK_REACTIVATED_ON_BLOCK_GROWTH", rack->generation() != genBefore && rack->isLoaded());
+        juce::AudioBuffer<float> big (2, kBlock * 4 * 3); // three times the new max
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 64, (juce::uint8) 100), 0);
+        big.clear();
+        rack->process (big, midi);
+        double peak = 0;
+        for (int c = 0; c < 2; ++c) peak = std::max (peak, (double) big.getMagnitude (c, 0, big.getNumSamples()));
+        std::printf ("RACK_OVERSIZED_BLOCK_PEAK=%.4f\n", peak);
+        check ("CHECK_RACK_OVERSIZED_BLOCK_RENDERS", peak > 0.001);
     }
     return rc;
 }

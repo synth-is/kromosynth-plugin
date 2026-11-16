@@ -1013,6 +1013,7 @@ bool KromosynthAudioProcessor::removeInstrument (const juce::String& id)
         clearMacros();
 
         suspendProcessing (false);
+        refreshLatency();
         updateHostDisplay();
     }
 
@@ -1426,6 +1427,13 @@ KromosynthAudioProcessor::loadInstrument (const juce::String& id)
 {
     JUCE_ASSERT_MESSAGE_THREAD
 
+    // Whichever engine ends up active on any of the return paths below, the host hears its latency.
+    struct RefreshLatencyOnExit
+    {
+        KromosynthAudioProcessor& p;
+        ~RefreshLatencyOnExit() { p.refreshLatency(); }
+    } refreshLatencyOnExit { *this };
+
     LoadOutcome outcome;
     outcome.id = id;
 
@@ -1829,6 +1837,23 @@ KromosynthAudioProcessor::loadInstrument (const juce::String& id)
     return outcome;
 }
 
+void KromosynthAudioProcessor::refreshLatency()
+{
+    // Only a wclap-rack has latency to report today: its active devices' summed clap.latency
+    // (WclapRack::reportedLatency). Every other engine is zero-latency. setLatencySamples notifies
+    // the host only when the value changes.
+    int latency = 0;
+   #if KROMOSYNTH_HAS_WCLAP
+    if (active_ == Active::wclapRack && wclapRack_ != nullptr && wclapRack_->isLoaded())
+        latency = (int) wclapRack_->reportedLatency();
+   #endif
+    if (latency != getLatencySamples())
+    {
+        setLatencySamples (latency);
+        logEvent ("latency_reported samples=" + juce::String (latency));
+    }
+}
+
 void KromosynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     logEvent ("prepareToPlay sampleRate=" + juce::String (sampleRate)
@@ -1962,7 +1987,15 @@ void KromosynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerB
         logEvent ("wclap_reactivate_failed");
         if (active_ == Active::wclap || active_ == Active::wclapRack) active_ = Active::none;
     }
+    // The same for a rack: its devices were activated with the old rate and max block, and a CLAP
+    // plugin must never be handed a block longer than that (synthis-uhm.20).
+    if (wclapChanged && wclapRack_ != nullptr && wclapRack_->isLoaded() && ! wclapRack_->reactivate (sampleRate, samplesPerBlock))
+    {
+        logEvent ("wclap_rack_reactivate_failed");
+        if (active_ == Active::wclapRack) active_ = Active::none;
+    }
     suspendProcessing (false);
+    refreshLatency();
    #endif
 
     // If setStateInformation ran first, this is where the instrument it named
@@ -2424,6 +2457,16 @@ void KromosynthAudioProcessor::rackSetParam (int device, juce::uint32 paramId, d
     // Message thread.
     if (auto* rack = wclapRack())
         rack->queueParam (device, paramId, value);
+}
+
+void KromosynthAudioProcessor::rackSetDeviceBypassed (int device, bool bypassed)
+{
+    JUCE_ASSERT_MESSAGE_THREAD
+    if (auto* rack = wclapRack())
+    {
+        rack->setDeviceBypassed (device, bypassed);
+        refreshLatency();
+    }
 }
 
 void KromosynthAudioProcessor::applyRackCcMappings (juce::MidiBuffer& midiMessages) noexcept

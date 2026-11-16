@@ -442,6 +442,9 @@ public:
     bool rackClearCc (int ccNumber, int channel);
     /** Editor: set a rack device param now (same path as a mapped CC). Message thread. */
     void rackSetParam (int device, juce::uint32 paramId, double value);
+    /** Editor: bypass or re-enable a rack device at runtime, then report the rack's new latency to
+        the host (a bypassed device is skipped, so its latency leaves the sum). Message thread. */
+    void rackSetDeviceBypassed (int device, bool bypassed);
     /** Audio thread: route + consume mapped CCs, and capture the learned CC. */
     void applyRackCcMappings (juce::MidiBuffer& midiMessages) noexcept;
    #endif
@@ -451,6 +454,11 @@ public:
 
     const InstrumentLibrary& library() const noexcept { return library_; }
    #endif
+
+    /** Reports the active engine's latency to the host (setLatencySamples): a wclap-rack's summed
+        clap.latency of its active devices, otherwise 0. Message thread; called after every load,
+        unload, re-activation and rack bypass change (synthis-uhm.20). */
+    void refreshLatency();
 
     /** Downloads in flight and their outcomes.
 

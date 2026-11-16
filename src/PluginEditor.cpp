@@ -957,7 +957,7 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
             bool ok = false;
             if (auto* rack = proc_.wclapRack(); rack != nullptr && args.size() >= 2 && args[0].isInt())
             {
-                rack->setDeviceBypassed ((int) args[0], ! (bool) args[1]);
+                proc_.rackSetDeviceBypassed ((int) args[0], ! (bool) args[1]); // + the new latency to the host
                 ok = true;
             }
             done (juce::var (ok));

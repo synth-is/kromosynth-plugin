@@ -12,13 +12,21 @@
 // The MANIFEST sha256 of each bundles/<key>/module.wasm is verified before opening; a mismatch is a
 // load failure (spec: hosts MUST refuse).
 //
-// Compiled only with -DSYNTHIS_WCLAP_HOST=ON (cmake/WclapBridge.cmake); the shipping build never sees
-// this file. Threads: load/saveState/loadState/unload on the message thread with the processor
-// suspended; process() on the audio thread, try-locked like WclapEngine (silence rather than wait).
+// Compiled only with -DSYNTHIS_WCLAP_HOST=ON (cmake/WclapBridge.cmake). Threads: load/saveState/
+// loadState/unload/reactivate/setDeviceBypassed on the message thread with the processor suspended or
+// under the rack lock; process() on the audio thread, try-locked like WclapEngine (silence rather than
+// wait).
 //
 // Realtime semantics follow the spec: devices run serially in process(), frames are NOT dropped; the
 // summed clap.latency of the active devices is reported upward via reportedLatency() so the host/DAW
-// can compensate. No restore()-style resets exist natively — each device is its own plugin instance.
+// can compensate (the processor passes it to setLatencySamples). No restore()-style resets exist
+// natively — each device is its own plugin instance.
+//
+// process() neither allocates nor frees (synthis-uhm.19): every per-block buffer is sized on the
+// message thread at load/reactivate. Capacities: kMaxEventsPerBlock note/MIDI events into the source
+// per block, kMaxPendingParams queued parameter sets per device between two blocks; beyond those,
+// events are dropped and counted (droppedEvents()), never grown. A host block longer than the block
+// the devices were activated with is processed in chunks of at most that size (CLAP forbids more).
 
 #pragma once
 
@@ -75,8 +83,13 @@ public:
         bypassed devices; the change is written into the saved rack document by saveState. */
     void setDeviceBypassed (int index, bool bypassed);
 
-    /** Sum of clap.latency over active devices (the source counts when it has audio output). */
-    uint32_t reportedLatency() const noexcept { return latencySum_; }
+    /** Sum of clap.latency over active (not bypassed) devices, re-read from the guests after load,
+        reactivate, loadState and every bypass change. Message thread to keep it current; any thread to read. */
+    uint32_t reportedLatency() const noexcept { return latencySum_.load (std::memory_order_relaxed); }
+
+    /** Note/MIDI events and queued parameter sets dropped because a block exceeded the fixed
+        capacities above (process() never grows its storage). Diagnostic; any thread. */
+    uint32_t droppedEvents() const noexcept;
 
     juce::String rackName() const { return rackName_; }
 
@@ -118,7 +131,7 @@ private:
     std::vector<juce::String> deviceNames_;
     std::vector<juce::String> deviceIds_;
     std::vector<bool> deviceSource_, deviceBypassed_;
-    uint32_t latencySum_ = 0;
+    std::atomic<uint32_t> latencySum_ { 0 };
 };
 
 #endif // KROMOSYNTH_HAS_WCLAP
