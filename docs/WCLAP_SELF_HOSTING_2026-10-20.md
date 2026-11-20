@@ -64,6 +64,15 @@ Odin 2 l.125-126, Surge `4f425b0` per its notice) [READ].
 | **Six Sines** | Own source MIT; dependencies sst-basic-blocks and sst-filters GPL-3.0, so `module.wasm` is **GPL-3.0**; `ui/ui.wasm` also contains JUCE so it is **AGPL-3.0** (the only bundle where the two modules differ) | `03f3b9af…` (+ pins in the Six Sines doc) | BSD-2 (libsamplerate), FFTPACK (pffft), zlib (TinyXML, strnatcmp), 0BSD (MTS-ESP), MIT texts | Row in `ow:README.md` l.27 calls it "MIT (GPL-3.0 as built)": never describe our served copy as MIT. Patch `six-sines-no-threads.patch` |
 | **RipplerX** | GPL-3.0 (not "or-later"); bundle AGPL-3.0 | `11683a6` (1.5.18) | Ubuntu Medium font under **Ubuntu Font Licence 1.0** (`licenses/UFL-1.0-Ubuntu.txt`, present in `ow:licenses/`); BSD limiter text; 0BSD (MTS-ESP) | Presets, images and **mallet samples** are listed under the GPL-3.0 row (notice l.26). UFL-1.0 has renaming and "no sale of the font alone" conditions **[UNVERIFIED]**. Patch `ripplerx-headless.patch` |
 | **Our DX7 core** | Apache-2.0 (per the task description; not found in this repo: **[UNVERIFIED]**, locate the repo and its `LICENSE`) | pin = our own tag | Apache-2.0 s.4(d): ship the `NOTICE` file if the core has one, keep copyright notices, state changes | Needs only the NOTICE and the licence text. If the DX7 core is *built into a JUCE bundle* (route 1 or 2 of `docs/WCLAP_GUEST_HOSTING_ROUTE.md`), that bundle is AGPL as a whole, and the DX7 core inside it is still Apache-2.0 for anyone who takes it from the core's own repo. If it is built as a **JUCE-free** WCLAP (like SC Dark, `ow:README.md` l.146-153) the bundle can stay Apache-2.0 + NOTICE **[COUNSEL]** (does Apache-2.0 plus dependencies force a different bundle licence?). Voice data: any DX7 sysex / patch bank licence is separate, see `docs/` DX7 sources note (Bobby Blues collection: public-domain claim only, internal use, per the workspace memory **[UNVERIFIED here]**), so **no sysex banks ship in the DX7 bundle** |
+| **Polarity SC Dark** (rack effect, internal only) | GPL-3.0-or-later (plugin and port); Rust, NIH-plug (ISC); **no JUCE** | plugin `cc990a1` (0.5.4); port `ow:6aa36fd` + local CMake fix | NIH-plug ISC (`licenses/NIH-plug-ISC.txt`); Rust crate licences in `licenses/rust/`, graph in `licenses/dependencies.json` | Sidechain input port; reported latency 2048 frames |
+| **OpenSpatialDelay** (rack effect, internal only) | plugin GPL-3.0; bundle **AGPL-3.0** (JUCE in both modules) | `14947a0` (1.0.0); port `ow:6aa36fd` + local CMake fix | libmysofa BSD-3; JUCE FLAC, HarfBuzz, SheenBidi (Apache-2.0), libjpeg, libpng, zlib; DejaVu; OFL-1.1 font | Latency 2048; reported tail 1,152,000 frames (24 s), which the rack's tail window cuts |
+| **WetChorus** (rack effect, internal only) | MIT (openDAW commons) | upstream commit not recorded in the bundle **[UNVERIFIED]** | the bundle has a LICENSE but **no NOTICES.md** | Latency 0 |
+| **ZL Compressor** (rack effect, internal only) | plugin **AGPL-3.0**; bundle AGPL-3.0 | `0074789` (after 0.6.1); port `ow:6aa36fd` + local CMake fix | Highway and zldsp_fft (Apache-2.0); JUCE items as above; DejaVu; OFL-1.1. ZL Audio and ZL Compressor logos are not covered by the licence | Sidechain input port; latency 0 |
+| **ZL Inflator** (rack effect, internal only) | plugin GPL-3.0; bundle AGPL-3.0 (JUCE) | `b71bf48` (after 0.3.0); port `ow:6aa36fd` + local CMake fix | Open Sans (Apache-2.0); JUCE items; DejaVu | Latency 0 |
+| **ZL Limiter** (rack effect, internal only) | plugin **AGPL-3.0**; bundle AGPL-3.0 | `cb52b21` (before its first release); port `ow:6aa36fd` + local CMake fix | Highway (Apache-2.0); JUCE items; DejaVu; OFL-1.1 | Latency 442 (lookahead) |
+| **ZL Loudness Match** (rack effect, internal only) | plugin GPL-3.0; bundle AGPL-3.0 (JUCE) | `0a567f8` (0.2.2); port `ow:6aa36fd` + local CMake fix | LUFSMeter core (MIT); Open Sans (Apache-2.0); JUCE items; DejaVu | Sidechain input port; latency 0 |
+| **ZL Spectrum Equalizer** (rack effect, internal only) | plugin **AGPL-3.0**; bundle AGPL-3.0 | `10388f0` (after 0.1.1); port `ow:6aa36fd` + local CMake fix | Highway and zldsp_fft (Apache-2.0); JUCE items; DejaVu; OFL-1.1 | Sidechain input port; latency 4096 |
+| **ZL Warm** (rack effect, internal only) | plugin GPL-3.0; bundle AGPL-3.0 (JUCE) | `48093f3` (after 0.2.1); port `ow:6aa36fd` + local CMake fix | friz animator (MIT); JUCE items; DejaVu | Latency 0 |
 
 Also confirm for every bundle **[UNVERIFIED]**: `ow:ports/<port>/LICENSE` is the plugin's own licence file, "when it
 is not MIT" (`ow:README.md` l.133). For Six Sines there is no `ports/six-sines/LICENSE`, so `licenses/GPL-3.0.txt`
@@ -339,3 +348,24 @@ The corresponding source for the engine bundles is the open-webclap pin recorded
 (upstream commit `0833f5b`, plus our three-commit patch queue on branch `synthis/main` of the fork
 `https://github.com/synth-is/open-webclap`; the public commit URL is a placeholder until the first push). Workflow and
 comparisons: `docs/OPEN_WEBCLAP_UPSTREAM_2026-10-22.md`.
+
+## Update 2026-11-20 (synthis-qvq.16): open-webclap effects for the rack, internal only
+
+Nine of the eleven effects open-webclap ports are built and installed on the Studio for the rack, in
+`~/wclap-bundles/rack/` with a `MANIFEST.json` (bundle key -> path + module.wasm sha256): Polarity SC Dark,
+OpenSpatialDelay, WetChorus, ZL Compressor, ZL Inflator, ZL Limiter, ZL Loudness Match, ZL Spectrum Equalizer,
+ZL Warm. Rows are in the table in section 2. **Internal only: never served or published.**
+
+- Built on the laptop from the synth-is fork at `6aa36fd`, plus a fix committed locally on branch
+  `synthis/zl-cmake-parallel-race` (`f6c1c34`, not pushed: the six ZL ports' module target now waits for the
+  generated `BinaryData.h`). Each bundle's NOTICES.md says "plus uncommitted changes: not a release build". The
+  task named the Studio checkout's pin `0833f5b`; these were built from the newer fork head instead. Before any of
+  them is served, rebuild from a pushed, tagged commit (checklist above).
+- **Not built: ZL Equalizer 2 and ZL Splitter.** open-webclap has no port of either, so they would be new
+  conversions, not builds.
+- Determinism: every bundle renders bit-identically twice in our Node host (wclap-rack's reference host), on the
+  laptop and on the Studio through kromosynth-burst's `src/rack/wclap-host.mjs`.
+- **Sidechain input port:** SC Dark, ZL Compressor, ZL Loudness Match, ZL Spectrum Equalizer (the rack feeds the
+  main port only; the sidechain stays silent).
+- **Reported latency (frames at 48 kHz):** SC Dark 2048, OpenSpatialDelay 2048, ZL Limiter 442,
+  ZL Spectrum Equalizer 4096; the others 0. The rack's WebCLAP processor compensates it.
