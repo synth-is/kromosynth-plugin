@@ -73,6 +73,11 @@ Odin 2 l.125-126, Surge `4f425b0` per its notice) [READ].
 | **ZL Loudness Match** (rack effect, internal only) | plugin GPL-3.0; bundle AGPL-3.0 (JUCE) | `0a567f8` (0.2.2); port `ow:6aa36fd` + local CMake fix | LUFSMeter core (MIT); Open Sans (Apache-2.0); JUCE items; DejaVu | Sidechain input port; latency 0 |
 | **ZL Spectrum Equalizer** (rack effect, internal only) | plugin **AGPL-3.0**; bundle AGPL-3.0 | `10388f0` (after 0.1.1); port `ow:6aa36fd` + local CMake fix | Highway and zldsp_fft (Apache-2.0); JUCE items; DejaVu; OFL-1.1 | Sidechain input port; latency 4096 |
 | **ZL Warm** (rack effect, internal only) | plugin GPL-3.0; bundle AGPL-3.0 (JUCE) | `48093f3` (after 0.2.1); port `ow:6aa36fd` + local CMake fix | friz animator (MIT); JUCE items; DejaVu | Latency 0 |
+| **Signalsmith Basics** (rack effects, internal only: Crunch, Limiter, Dynamics, Chorus, Frequency Shifter, Reverb) | MIT (one bundle, seven plugins; the analyser is not used) | port `ow:6aa36fd` + local CMake fix; upstream commit not recorded in the bundle **[UNVERIFIED]** | the bundle's LICENSE only; **no NOTICES.md** | Latency: Crunch 32, Limiter 960, others 0; Reverb reports a 3 s tail; Dynamics has a sidechain port |
+| **Tapelectric** (rack effect, internal only) | plugin AGPL-3.0; bundle AGPL-3.0 (JUCE) | aquanode-plugins `35f0676` (1.0); port `ow:6aa36fd` + local CMake fix | JUCE items as above | Latency 0. Its hum and tape-noise generators are fixed off in the rack |
+| **oXygen** (rack effect, internal only) | plugin BSD-3-Clause; bundle **AGPL-3.0** (JUCE) | `e261ea5` (1.2.1); port `ow:6aa36fd` + local CMake fix | BSD-3-Clause text (`licenses/BSD-3-Clause-oXygen.txt`); JUCE items | Latency 301 |
+| **Pearls** (rack effect, internal only) | MIT (openDAW) | port `ow:6aa36fd` + local CMake fix; upstream commit not recorded in the bundle **[UNVERIFIED]** | the bundle's LICENSE only | Latency 14 |
+| **Glitchfest** (not used in the rack) | CC0-1.0 (opendaw-commons repo licence, `1d0c68a`) | built from opendaw-commons beside the fork | the bundle carries **no licence file** | Excluded: follows the host transport, so it passes audio through unchanged in the rack host |
 
 Also confirm for every bundle **[UNVERIFIED]**: `ow:ports/<port>/LICENSE` is the plugin's own licence file, "when it
 is not MIT" (`ow:README.md` l.133). For Six Sines there is no `ports/six-sines/LICENSE`, so `licenses/GPL-3.0.txt`
@@ -369,3 +374,9 @@ ZL Warm. Rows are in the table in section 2. **Internal only: never served or pu
   main port only; the sidechain stays silent).
 - **Reported latency (frames at 48 kHz):** SC Dark 2048, OpenSpatialDelay 2048, ZL Limiter 442,
   ZL Spectrum Equalizer 4096; the others 0. The rack's WebCLAP processor compensates it.
+
+## Update 2026-11-21: nine more fork-built effects for the rack, internal only
+
+Signalsmith Basics (six effects), Tapelectric, oXygen and Pearls were already built in the synth-is fork and are
+now installed in `~/wclap-bundles/rack/` on the Studio beside the first nine, with parameter dumps in
+kromosynth-burst and rows in the section 2 table. Glitchfest is installed but not used (it needs a transport).
