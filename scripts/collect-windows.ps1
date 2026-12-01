@@ -32,10 +32,15 @@ if (-not $NoBuild) {
     # The VST3 target's post-build step copies into Program Files and fails
     # without administrator rights. The bundle in build\ is complete by then, so
     # that failure is tolerated; the output is checked below.
-    & $cmake --build build/win --config $Config --target KromosynthPlugin_Standalone
-    if ($LASTEXITCODE -ne 0) { throw 'Standalone build failed' }
-    & $cmake --build build/win --config $Config --target KromosynthPlugin_VST3
-    if ($LASTEXITCODE -ne 0) { Write-Warning 'VST3 target returned non-zero (expected without admin: the copy to Program Files). Checking the bundle.' }
+    # Native-command output must not become a terminating error here.
+    $ErrorActionPreference = 'Continue'
+    & $cmake --build build/win --config $Config --target KromosynthPlugin_Standalone | Out-Host
+    $standaloneExit = $LASTEXITCODE
+    & $cmake --build build/win --config $Config --target KromosynthPlugin_VST3 | Out-Host
+    $vst3Exit = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($standaloneExit -ne 0) { throw "Standalone build failed (exit $standaloneExit)" }
+    if ($vst3Exit -ne 0) { Write-Warning 'VST3 target returned non-zero (expected without admin or with REAPER holding the installed DLL: the copy to Program Files). Checking the bundle in build\ instead.' }
 }
 
 $art = Join-Path $root "build\win\src\KromosynthPlugin_artefacts\$Config"
