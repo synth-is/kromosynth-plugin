@@ -337,6 +337,13 @@ target_compile_definitions(KromosynthPlugin PRIVATE
     # WebBrowserComponent.  On macOS / iOS this is silently ignored.
     JUCE_USE_WIN_WEBVIEW2=1
 
+    # ...and link the WebView2 loader STATICALLY. With only JUCE_USE_WIN_WEBVIEW2=1
+    # JUCE loads WebView2Loader.dll at run time, finds none beside the host, and
+    # silently falls back to the Internet Explorer control (REAPER on Windows showed
+    # IE's "Can't reach this page https://juce.backend", 2026-12-01). NEEDS_WEBVIEW2
+    # already links WebView2LoaderStatic.lib; this tells JUCE to use it.
+    $<$<BOOL:${WIN32}>:JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1>
+
     # STAGE 1 (2026-08-28): native integration and a resource provider are now
     # ON for the shell component. The Stage 0 reasoning below was correct and
     # is kept because it explains what changed and why it was safe to change.
