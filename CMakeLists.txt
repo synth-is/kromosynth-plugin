@@ -17,6 +17,15 @@ cmake_minimum_required(VERSION 3.24)
 
 project(KromosynthPlugin VERSION 0.10.0 LANGUAGES C CXX)
 
+# Windows: link the C++ runtime statically (/MT) for every target. The prebuilt
+# wasmtime.lib is built against the static CRT, and mixing it with JUCE and sfizz on
+# the default /MD fails with LNK2038 "RuntimeLibrary mismatch" and LNK1169. A plugin
+# that carries its own runtime also needs no Visual C++ redistributable on the
+# user's machine. Must be set before any target is created. (synthis-59r.7)
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # ── Options ──────────────────────────────────────────────────────────────────
 option(KROMOSYNTH_BUILD_SAMPLER  "Build the sfizz sampler engine (Task 2)" OFF)
 option(KROMOSYNTH_BUILD_FAUST    "Build the wasmtime Faust engine (Stage 2)" OFF)
