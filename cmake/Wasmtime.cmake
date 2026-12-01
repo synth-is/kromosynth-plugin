@@ -80,9 +80,11 @@ else()
     set(_kw_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
 endif()
 
-if(_kw_arch STREQUAL "arm64" OR _kw_arch STREQUAL "aarch64")
+# Windows reports the host processor as AMD64 (or ARM64), macOS as x86_64 (or arm64).
+string(TOLOWER "${_kw_arch}" _kw_arch_lc)
+if(_kw_arch_lc STREQUAL "arm64" OR _kw_arch_lc STREQUAL "aarch64")
     set(_kw_slug "aarch64")
-elseif(_kw_arch STREQUAL "x86_64")
+elseif(_kw_arch_lc STREQUAL "x86_64" OR _kw_arch_lc STREQUAL "amd64")
     set(_kw_slug "x86_64")
 else()
     message(FATAL_ERROR "unsupported architecture for wasmtime: ${_kw_arch}")
