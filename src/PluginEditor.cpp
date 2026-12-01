@@ -2610,6 +2610,19 @@ void KromosynthAudioProcessorEditor::InstrumentedBrowser::pageFinishedLoading (c
 bool KromosynthAudioProcessorEditor::InstrumentedBrowser::pageLoadHadNetworkError (const juce::String& errorInfo)
 {
     proc_.logEvent ("PAGE_LOAD_ERROR " + errorInfo);
+
+    // WebView2 reports a navigation that a newer navigation superseded as
+    // COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED (9), formatted by JUCE as
+    // "Error code: 9". The editor issues the shell's section URL and then the
+    // requested one a few ms apart on first load; the first is cancelled by the
+    // second. That is not a failure, and returning true would replace the page
+    // that is about to finish loading with JUCE's "Error code: 9" text page.
+    if (errorInfo.trim() == "Error code: 9")
+    {
+        proc_.logEvent ("PAGE_LOAD_SUPERSEDED (navigation cancelled by a newer one; not shown as an error)");
+        return false;
+    }
+
     return true;   // show the default error page rather than a blank window
 }
 
