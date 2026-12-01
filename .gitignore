@@ -14,3 +14,6 @@ cmake-build-*/
 # Stage 0 logs, if anyone copies them into the repo
 *.log
 build/icon-experiment/
+
+# Collected release bundles (scripts/collect-windows.ps1)
+dist/
