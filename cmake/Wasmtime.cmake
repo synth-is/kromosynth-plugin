@@ -179,9 +179,18 @@ elseif(WIN32)
         IMPORTED_LOCATION "${_kw_dir}/lib/wasmtime.lib"
         INTERFACE_INCLUDE_DIRECTORIES "${_kw_dir}/include")
 
-    # On Windows, the DLL is a separate file.  The consumer must ensure
-    # wasmtime.dll is on PATH (ship it alongside the plugin or in the
-    # system PATH).  No framework links needed.
+    # lib/wasmtime.lib in the release zip is the STATIC library (the DLL's import
+    # library is lib/wasmtime.dll.lib). Linking it statically means no wasmtime.dll
+    # to ship beside the plugin, but on Windows the headers declare every function
+    # __declspec(dllimport) unless told otherwise, which asks the linker for __imp_*
+    # symbols the static library does not have (LNK2019 __imp_wasm_engine_new ...).
+    # Wasmtime's C API docs: define WASM_API_EXTERN and WASI_API_EXTERN empty when
+    # linking statically, and link the system libraries the Rust runtime uses.
+    # (synthis-59r.7, first Windows build, 2026-12-01)
+    set_target_properties(wasmtime::wasmtime PROPERTIES
+        INTERFACE_COMPILE_DEFINITIONS "WASM_API_EXTERN=;WASI_API_EXTERN="
+        INTERFACE_LINK_LIBRARIES
+            "ws2_32;advapi32;userenv;ntdll;shell32;ole32;bcrypt")
 endif()
 
 message(STATUS "wasmtime ${KROMOSYNTH_WASMTIME_VERSION} (${_kw_slug}) at ${_kw_dir}")
