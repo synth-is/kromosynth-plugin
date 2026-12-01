@@ -99,6 +99,35 @@ using namespace kromosynth;
 // periodMs until the window is spent. Recursion through callAfterDelay with a
 // SafePointer rather than a juce::Timer member, so there is nothing to stop and
 // nothing left running if the editor is destroyed mid-run.
+#if ! KROMOSYNTH_EDITOR_STUB
+// The options every embedded browser in the editor starts from.
+//
+// Windows: JUCE's default backend there is the legacy Internet Explorer control,
+// which cannot serve the shell page from the resource provider (the page failed
+// with "Can't reach this page: https://juce.backend", REAPER on Windows,
+// 2026-12-01) and cannot run synth.is. Ask for WebView2 explicitly. WebView2 also
+// needs a WRITABLE user-data folder: its default is next to the host executable,
+// which for REAPER is under Program Files, so give it one under LocalAppData.
+// Elsewhere this is a plain Options{}.
+static juce::WebBrowserComponent::Options kromosynthBrowserOptions()
+{
+    using Options = juce::WebBrowserComponent::Options;
+    Options options;
+
+   #if JUCE_WINDOWS && JUCE_USE_WIN_WEBVIEW2
+    const auto dataFolder = juce::File::getSpecialLocation (juce::File::windowsLocalAppData)
+                                .getChildFile ("Synth.is").getChildFile ("WebView2");
+    dataFolder.createDirectory();
+
+    options = options
+        .withBackend (Options::Backend::webview2)
+        .withWinWebView2Options (Options::WinWebView2{}.withUserDataFolder (dataFolder));
+   #endif
+
+    return options;
+}
+#endif
+
 static void fireSentinelProbe (juce::Component::SafePointer<juce::WebBrowserComponent> browser,
                                int periodMs, int remainingMs)
 {
@@ -259,7 +288,7 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
 #else
     using Options = juce::WebBrowserComponent::Options;
 
-    auto options = Options{}
+    auto options = kromosynthBrowserOptions()
         // Without this the page is torn down and reloaded every time the host
         // hides the editor, which would make "does it survive close/reopen"
         // a question about JUCE's default rather than about the host.
@@ -1364,7 +1393,7 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
     // Created but not shown. The shell is what opens on launch, because the
     // shell is the surface that works offline.
     site_ = std::make_unique<InstrumentedBrowser> (
-        Options{}.withKeepPageLoadedWhenBrowserIsHidden(), proc_);
+        kromosynthBrowserOptions().withKeepPageLoadedWhenBrowserIsHidden(), proc_);
     site_->interceptsSentinels = true;
 
     // Stored, not acted on. The editor holds the last thing the site said and
