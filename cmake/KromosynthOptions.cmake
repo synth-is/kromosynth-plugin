@@ -13,6 +13,12 @@ function(kromosynth_configure_target target_name)
         CXX_EXTENSIONS OFF
         CXX_STANDARD_REQUIRED ON)
 
-    target_compile_options(${target_name} PRIVATE
-        -Wall -Wextra -Wpedantic)
+    # -Wall/-Wextra/-Wpedantic are GCC/Clang spellings: MSVC reads /Wextra as a bad
+    # numeric argument to /W (D8021), so it gets its own warning level.
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W3)
+    else()
+        target_compile_options(${target_name} PRIVATE
+            -Wall -Wextra -Wpedantic)
+    endif()
 endfunction()
