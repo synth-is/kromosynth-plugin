@@ -115,8 +115,19 @@ static juce::WebBrowserComponent::Options kromosynthBrowserOptions()
     Options options;
 
    #if JUCE_WINDOWS && JUCE_USE_WIN_WEBVIEW2
+    // One folder PER HOST EXECUTABLE (reaper, Synth.is standalone, another DAW).
+    // WebView2 lets several processes share a user-data folder only when their
+    // environment settings match; a second host with different ones (REAPER and
+    // the standalone differ in DPI awareness, for one) gets its controller
+    // creation refused, which JUCE swallows: the editor shows a blank white
+    // page and the log has no load error (standalone, 2026-12-02, with REAPER
+    // still running).
+    const auto hostName = juce::File::getSpecialLocation (juce::File::currentExecutableFile)
+                              .getFileNameWithoutExtension()
+                              .retainCharacters ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-");
     const auto dataFolder = juce::File::getSpecialLocation (juce::File::windowsLocalAppData)
-                                .getChildFile ("Synth.is").getChildFile ("WebView2");
+                                .getChildFile ("Synth.is").getChildFile ("WebView2")
+                                .getChildFile (hostName.isNotEmpty() ? hostName : "host");
     dataFolder.createDirectory();
 
     options = options
@@ -1427,7 +1438,15 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
             safeEditor->onAcquisitionFinished (artifactId, ok, name, verb);
         });
 
-    addChildComponent (*site_);
+    // NOT added as a child here: see attachSiteIfNeeded(). The site is loaded
+    // lazily, but a WebBrowserComponent that is a child of the editor gets its
+    // WebView2 created eagerly even while hidden. On Windows JUCE creates
+    // WebView2 views one at a time, and the site's creation (first, because it
+    // was added before the shell had a page) was aborted when the Standalone
+    // replaced its native window handle; the shell's creation, queued behind
+    // it, then often never started -- a blank white shell on roughly half of
+    // Standalone launches (2026-12-02). With the site detached, the shell is
+    // the only view creating at start-up.
 
     // Sentinel rate probe only (synthis-7o3.1; see pageFinishedLoading): the
     // site loads lazily, so a measurement run has to open it itself or the
@@ -1530,7 +1549,25 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
     // (kKeyboardHeight) is reserved inside resized() on top of this minimum,
     // not added to it.
     setResizeLimits (640, 400, 3840, 2400);
-    setSize (1280, 800);
+
+    // 1280 x 800 is a fixed guess, and the standalone window puts a title bar
+    // and borders AROUND it: on a display with less than ~840 usable points
+    // (1080p at 150% scaling is 1280 x 720) the window ran off the screen and
+    // its title bar, controls and resize edges were out of reach. In the
+    // Standalone, fit the initial size to the primary display's usable area,
+    // leaving room for the window chrome. Plugin hosts size their own window
+    // around the editor and are left at the default.
+    int initialW = 1280, initialH = 800;
+    if (proc_.wrapperType == juce::AudioProcessor::wrapperType_Standalone)
+    {
+        if (const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+        {
+            constexpr int chromeW = 24, chromeH = 72;   // borders; title bar + bottom border
+            initialW = juce::jlimit (640, 1280, display->userArea.getWidth()  - chromeW);
+            initialH = juce::jlimit (400,  800, display->userArea.getHeight() - chromeH);
+        }
+    }
+    setSize (initialW, initialH);
 #endif
 
 #if ! JUCE_IOS
@@ -2193,9 +2230,20 @@ void KromosynthAudioProcessorEditor::StubContent::paint (juce::Graphics&) {}
 
 // ── Lifecycle hooks ──────────────────────────────────────────────────────────
 
+void KromosynthAudioProcessorEditor::attachSiteIfNeeded()
+{
+    if (site_ != nullptr && site_->getParentComponent() == nullptr)
+    {
+        addChildComponent (*site_);
+        resized();   // gives the newly attached site its bounds
+    }
+}
+
 void KromosynthAudioProcessorEditor::navigateSiteTo (const juce::String& path)
 {
     if (site_ == nullptr) return;
+
+    attachSiteIfNeeded();
 
     // Same ?client marker showSite appends, so the app still knows where it is
     // -- a deep link that lost it would render the browser presentation inside
@@ -2216,6 +2264,9 @@ void KromosynthAudioProcessorEditor::showSite (bool shouldShowSite)
         return;
 
     siteVisible_ = shouldShowSite;
+
+    if (shouldShowSite)
+        attachSiteIfNeeded();
 
     // While the site view is hidden no silence clock runs on the activity
     // list; showing it again restarts the clocks from zero.

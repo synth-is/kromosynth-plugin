@@ -133,6 +133,11 @@ private:
     // follow a sign-in redirect.
     std::unique_ptr<InstrumentedBrowser> site_;
 
+    /** Adds site_ to the editor the first time it is needed. Until then it has
+        no parent, hence no native peer, hence no WebView2 -- see the comment
+        in the constructor for why that matters. */
+    void attachSiteIfNeeded();
+
     /** Swaps which surface is visible. */
     void showSite (bool shouldShowSite);
 
