@@ -1628,13 +1628,14 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
     const auto shellRoot = juce::WebBrowserComponent::getResourceProviderRoot()
                          + "?v=" + juce::String (juce::Time::getHighResolutionTicks());
 
+   #if JUCE_WINDOWS
     // Which browser backend this binary was built to ask for. The Windows log of
     // 2026-12-01 showed IE's res://ieframe.dll error page and nothing said whether
     // the binary was stale or WebView2 had failed to start; this line answers that.
+    // Windows only: JUCE_WINDOWS is not defined elsewhere, so it cannot be a value.
     proc_.logEvent ("browser_backend build_webview2=" + juce::String (JUCE_USE_WIN_WEBVIEW2)
-                    + " build_webview2_static=" + juce::String (JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING)
-                    + " windows=" + juce::String (JUCE_WINDOWS ? 1 : 0)
-                    + " webview2_requested=" + juce::String ((JUCE_WINDOWS && JUCE_USE_WIN_WEBVIEW2) ? 1 : 0));
+                    + " build_webview2_static=" + juce::String (JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING));
+   #endif
 
     proc_.logEvent ("navigating to shell " + shellRoot);
     browser_->goToURL (shellRoot);
