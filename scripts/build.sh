@@ -64,10 +64,13 @@ done
 # deliberately.
 FAUST="${KROMOSYNTH_BUILD_FAUST:-ON}"
 
-# The WCLAP host (wclap-bridge + WclapEngine/WclapRack) is OFF by default so the shipping
-# build is unchanged; KROMOSYNTH_WCLAP_HOST=ON in the environment turns it on (the spike
-# used the raw -D flag — see docs/PLUGIN_WCLAP_HOST_SPIKE.md).
-WCLAP="${KROMOSYNTH_WCLAP_HOST:-OFF}"
+# The WCLAP host (wclap-bridge + WclapEngine/WclapRack) is ON by default (2026-11-12), so
+# wclap-rack bundles load as presets in the shipping build. It needs the Wasmtime Faust
+# engine, so it follows FAUST down to OFF; KROMOSYNTH_WCLAP_HOST=OFF in the environment
+# turns it off deliberately (see docs/PLUGIN_WCLAP_HOST_SPIKE.md).
+WCLAP_DEFAULT=ON
+[[ "$FAUST" == "OFF" ]] && WCLAP_DEFAULT=OFF
+WCLAP="${KROMOSYNTH_WCLAP_HOST:-$WCLAP_DEFAULT}"
 
 AU_DEST="$HOME/Library/Audio/Plug-Ins/Components/Synth.is.component"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"

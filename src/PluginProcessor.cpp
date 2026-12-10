@@ -1449,6 +1449,13 @@ KromosynthAudioProcessor::loadInstrument (const juce::String& id)
         // that simply are not there, and deliberately does not distinguish:
         // telling a caller which of the two happened is a directory oracle.
         outcome.detail = "no such instrument in the local library";
+       #if ! KROMOSYNTH_HAS_WCLAP
+        // A rack folder resolves as "none" in a build without the WCLAP host, which reads as a
+        // missing instrument. Say what is actually wrong: the entry is there, this build cannot play it.
+        if (! id.containsAnyOf ("/\\") && ! id.contains ("..")
+            && InstrumentLibrary::root().getChildFile (id).getChildFile ("rack.json").existsAsFile())
+            outcome.detail = "This is a rack, and this build of Synth.is cannot play racks. Update to the latest version.";
+       #endif
         logEvent ("instrument_load_rejected id=" + id);
         return outcome;
     }

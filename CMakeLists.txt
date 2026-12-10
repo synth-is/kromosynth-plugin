@@ -43,10 +43,19 @@ option(KROMOSYNTH_BUILD_FAUST    "Build the wasmtime Faust engine (Stage 2)" OFF
 option(KROMOSYNTH_WASM3          "Use the wasm3 interpreter for the Faust engine" OFF)
 option(KROMOSYNTH_WEBVIEW_PROBE  "Inject the Stage 0 environment probe JS"  ON)
 
-# synthis-et4.3 spike: host WCLAPs (CLAP plugins compiled to WebAssembly, e.g. Surge XT) inside the plugin
-# through the wclap-bridge, on the SAME Wasmtime FaustEngine uses. OFF: the shipping build is unchanged,
-# no bridge is fetched and nothing below is compiled. macOS only. See cmake/WclapBridge.cmake.
-option(SYNTHIS_WCLAP_HOST "Host WCLAP instruments through the wclap-bridge (spike, macOS)" OFF)
+# synthis-et4.3: host WCLAPs (CLAP plugins compiled to WebAssembly, e.g. Surge XT) and wclap-rack bundles
+# inside the plugin through the wclap-bridge, on the SAME Wasmtime FaustEngine uses. ON by default
+# (2026-11-12) wherever it can build: macOS (not iOS, which forbids the JIT) with the Wasmtime Faust engine.
+# Elsewhere the default is OFF; forcing it ON there fails in cmake/WclapBridge.cmake with the reason. OFF:
+# no bridge is fetched and nothing below is compiled. The value is cached: an existing build dir keeps the
+# value it was first configured with (scripts/build.sh passes it explicitly).
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND KROMOSYNTH_BUILD_FAUST AND NOT KROMOSYNTH_WASM3)
+    set(_synthis_wclap_host_default ON)
+else()
+    set(_synthis_wclap_host_default OFF)
+endif()
+option(SYNTHIS_WCLAP_HOST "Host WCLAP instruments and wclap-rack bundles through the wclap-bridge (macOS)"
+       ${_synthis_wclap_host_default})
 
 # synthis-et4.9: the plugin as a WCLAP itself (skeleton: a sine voice, no Faust, no sampler). Different toolchain
 # (Emscripten, from the open-webclap kit), so this only adds the `synthis_webclap` custom target to the native tree,

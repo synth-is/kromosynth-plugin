@@ -124,6 +124,7 @@ cmake -S . -B "$BUILD_DIR" -G "Unix Makefiles" \
       -DKROMOSYNTH_BUILD_FAUST=ON \
       -DKROMOSYNTH_COPY_AFTER_BUILD=OFF \
       -DKROMOSYNTH_SIGN_IDENTITY="$APP_CERT" \
+      -DSYNTHIS_WCLAP_HOST="${KROMOSYNTH_WCLAP_HOST:-ON}" \
       >/dev/null
 
 say "Building AU and VST3..."

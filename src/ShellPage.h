@@ -331,7 +331,7 @@ inline constexpr const char* kIndexHtml = R"HTML(<!DOCTYPE html>
   .row .devbtn:hover { background: var(--border); color: var(--text-primary); }
   .row .devices { margin: 4px 0 3px 19px; display: flex; flex-direction: column; gap: 3px; }
   .row .devline {
-    display: flex; align-items: center; gap: 8px; font-size: 12px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px;
     padding: 3px 8px; border: 1px solid var(--border-subtle); border-radius: 5px;
     background: var(--surface-base); cursor: pointer; color: var(--text-body);
   }
@@ -349,7 +349,9 @@ inline constexpr const char* kIndexHtml = R"HTML(<!DOCTYPE html>
     border: 1px solid var(--border); border-radius: 4px; padding: 0 6px;
   }
   .row .devline .mini:hover { background: var(--border); color: var(--text-primary); }
-  .row .params { margin: 1px 0 3px 10px; display: flex; flex-direction: column; gap: 2px; }
+  /* The params wrapper sits INSIDE the device line (a flex row), so it takes the whole next line
+     instead of squeezing in beside the device name, which left a blank band on the left. */
+  .row .params { flex: 0 0 100%; margin: 4px 0 2px 0; display: flex; flex-direction: column; gap: 2px; cursor: default; }
   .row .param { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-body); }
   .row .param .pname { flex: 0 0 32%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row .param input[type=range] { flex: 1 1 auto; min-width: 40px; }
@@ -1798,6 +1800,8 @@ function deviceLine (d, openIdx) {
     if (paramsWrap) { paramsWrap.remove(); paramsWrap = null; return; }
     paramsWrap = document.createElement('div');
     paramsWrap.className = 'params';
+    // A click on a slider must not fall through to the line's "open this device's UI".
+    paramsWrap.addEventListener('click', function (e2) { e2.stopPropagation(); });
     paramsWrap.textContent = 'loading…';
     line.appendChild(paramsWrap);
     try {
