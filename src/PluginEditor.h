@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <atomic>
 #include "PluginProcessor.h"
 #include "ArtifactAcquisition.h"
 #include "AuthSentinel.h"
@@ -20,6 +21,7 @@
 // (docs/RENDER_PROGRESS_DESIGN.md, synthis-7o3.2). Header-only, like
 // AuthSentinel.h.
 #include "ProgressSentinel.h"
+#include "UpdateCheck.h"
 #include "ActivityList.h"
 // Desktop only inside, and it declares nothing on iOS. See the header for why
 // that is the platform's decision rather than ours.
@@ -206,6 +208,13 @@ private:
         wrong state.
     */
     void pushActivity();
+
+    // "A newer build exists" (UpdateCheck.h): answered from the on-disk cache, refreshed at most
+    // once a day on a background thread; the shell shows a badge and opens the download page.
+    kromosynth::update::Info currentUpdate() const;
+    juce::var updateInfoVar() const;
+    void startUpdateFetchIfDue();
+    std::atomic<bool> updateFetchStarted_ { false };
 
     // WebBrowserComponent has no URL getter in JUCE 9 -- goToURL only, no
     // getCurrentURL -- so "has the site been navigated yet" is tracked here

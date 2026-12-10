@@ -594,6 +594,15 @@ inline constexpr const char* kIndexHtml = R"HTML(<!DOCTYPE html>
     font-size: 10px; line-height: 15px; text-align: center; font-weight: 600;
   }
   nav#chrome .tab .libbadge[hidden] { display: none; }
+  /* THE UPDATE BADGE: a newer Synth.is build exists. A pill beside Panic; clicking opens the
+     download page in the system browser. Nothing is downloaded or installed from here. */
+  nav#chrome .updatebadge {
+    flex: 0 0 auto; margin: 0 8px; padding: 2px 9px; border-radius: 10px;
+    background: var(--accent); color: var(--on-accent); border: 0;
+    font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  nav#chrome .updatebadge[hidden] { display: none; }
+
   nav#chrome .tab .libbadge.dot {
     min-width: 0; width: 8px; height: 8px; padding: 0;
     background: transparent; border: 2px solid var(--accent);
@@ -890,6 +899,7 @@ inline constexpr const char* kIndexHtml = R"HTML(<!DOCTYPE html>
          which is why ChromeBar drew a second one -- and two Panic buttons 30px
          apart is the duplication that made the old bar look hand-rolled. One
          button, and the existing handler finds it unchanged. -->
+    <button class="updatebadge" id="updatebadge" hidden>Update</button>
     <button class="panic" id="panic" title="Reinitialise all voices">Panic</button>
 
     <!-- WHO YOU ARE, in the bar rather than in a band.
@@ -2618,6 +2628,8 @@ if (backend) {
   backend.addEventListener('rendersChanged', function () {
     refreshRenders();
   });
+  backend.addEventListener('updateChanged', function () { refreshUpdate(); });
+  refreshUpdate();
 }
 
 document.getElementById('rreveal').addEventListener('click', function () {
@@ -3005,6 +3017,24 @@ function pulseLibraryTab () {
   libtab.classList.add('pulse');
   setTimeout(function () { libtab.classList.remove('pulse'); }, 700);
 }
+
+// A newer build exists (native UpdateCheck): a pill beside Panic. The native side answers from its
+// cache at once and starts a fetch when one is due; updateChanged says the fetch landed.
+function renderUpdate (u) {
+  const b = document.getElementById('updatebadge');
+  if (!b) return;
+  if (!u || !u.available) { b.hidden = true; return; }
+  b.textContent = 'Update ' + u.version;
+  b.title = (u.notes ? u.notes + '\n\n' : '') + 'You have ' + u.current + '. Opens the download page.';
+  b.hidden = false;
+}
+function refreshUpdate () {
+  call('getUpdateInfo').then(renderUpdate).catch(function () {});
+}
+(function () {
+  const b = document.getElementById('updatebadge');
+  if (b) b.addEventListener('click', function () { call('openUpdatePage').catch(function () {}); });
+})();
 
 function clearLibraryBadge () {
   const b = document.getElementById('libbadge');

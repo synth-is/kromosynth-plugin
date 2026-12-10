@@ -361,6 +361,7 @@ target_compile_definitions(KromosynthPlugin PRIVATE
     # semantics, with native integration OFF. Neither compromises the other.
     # See WP_SYNTHIS_PLUGIN.md §12.
     KROMOSYNTH_WEB_APP_URL="${KROMOSYNTH_WEB_APP_URL}"
+    KROMOSYNTH_PLUGIN_VERSION="${PROJECT_VERSION}"
     KROMOSYNTH_VI_SERVICE_URL="${KROMOSYNTH_VI_SERVICE_URL}"
 
     # Defined on EVERY platform, not only iOS, for the same reason

@@ -7,6 +7,7 @@
 #include "Palette.h"
 #include "CheckoutSentinel.h"
 #include "ExternalBrowser.h"
+#include "UpdateCheck.h"
 // For renders::outbox(), handed to the runner beside the library root. See
 // AcquisitionRunner::start on why both destinations are passed rather than
 // resolved in there.
@@ -1170,6 +1171,30 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
 
             done (juce::var (true));
         })
+        .withNativeFunction ("getUpdateInfo",
+                             [this] (const juce::Array<juce::var>&,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            // Answers from the on-disk cache at once; if a fetch is due it starts one in the
+            // background and pushes updateChanged when it lands. Nothing on iOS.
+            const auto v = updateInfoVar();
+            proc_.logEvent ("update_info available=" + juce::String (currentUpdate().available ? 1 : 0)
+                            + " cache=" + kromosynth::update::cacheFile().getFullPathName());
+            done (v);
+            startUpdateFetchIfDue();
+        })
+        .withNativeFunction ("openUpdatePage",
+                             [this] (const juce::Array<juce::var>&,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            // The URL comes from our own cache, always on our own site; the plugin downloads
+            // and installs nothing, it only opens the page in the system browser.
+            const auto info = currentUpdate();
+            if (! info.available) { done (juce::var (false)); return; }
+            proc_.logEvent ("update_page_open " + info.url);
+            kromosynth::browser::openExternal (*this, juce::URL (info.url), proc_.wrapperType);
+            done (juce::var (true));
+        })
         .withNativeFunction ("openSitePath",
                              [this] (const juce::Array<juce::var>& args,
                                      juce::WebBrowserComponent::NativeFunctionCompletion done)
@@ -1885,6 +1910,50 @@ void KromosynthAudioProcessorEditor::onAcquisitionFinished (const juce::String& 
         pushActivity();
 }
 
+#if JUCE_IOS
+ #define KROMOSYNTH_UPDATE_PLATFORM ""
+#elif JUCE_WINDOWS
+ #define KROMOSYNTH_UPDATE_PLATFORM "windows"
+#else
+ #define KROMOSYNTH_UPDATE_PLATFORM "macos"
+#endif
+
+kromosynth::update::Info KromosynthAudioProcessorEditor::currentUpdate() const
+{
+    const juce::String platform (KROMOSYNTH_UPDATE_PLATFORM);
+    if (platform.isEmpty()) return {};
+    return kromosynth::update::cached (platform, KROMOSYNTH_PLUGIN_VERSION, KROMOSYNTH_WEB_APP_URL);
+}
+
+juce::var KromosynthAudioProcessorEditor::updateInfoVar() const
+{
+    const auto info = currentUpdate();
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("available", info.available);
+    o->setProperty ("version", info.version);
+    o->setProperty ("notes", info.notes);
+    o->setProperty ("current", juce::String (KROMOSYNTH_PLUGIN_VERSION));
+    return juce::var (o);
+}
+
+void KromosynthAudioProcessorEditor::startUpdateFetchIfDue()
+{
+    if (juce::String (KROMOSYNTH_UPDATE_PLATFORM).isEmpty()) return;
+    if (updateFetchStarted_.exchange (true)) return;          // once per editor
+    if (! kromosynth::update::dueForFetch()) return;
+
+    juce::Thread::launch ([safe = juce::Component::SafePointer<KromosynthAudioProcessorEditor> (this)]
+    {
+        const bool ok = kromosynth::update::fetchAndCache (KROMOSYNTH_WEB_APP_URL);
+        if (! ok) return;                                      // offline: stay silent
+        juce::MessageManager::callAsync ([safe]
+        {
+            if (safe != nullptr && safe->browser_ != nullptr)
+                safe->browser_->emitEventIfBrowserIsVisible ("updateChanged", juce::var (true));
+        });
+    });
+}
+
 void KromosynthAudioProcessorEditor::pushActivity()
 {
     // Content-free, like rendersChanged: the page answers with getActivity.
@@ -2270,7 +2339,7 @@ void KromosynthAudioProcessorEditor::navigateSiteTo (const juce::String& path)
     const juce::String url = juce::String (KROMOSYNTH_WEB_APP_URL)
                            + path
                            + (path.contains ("?") ? "&" : "?")
-                           + "client=synthis-plugin&chrome=host";
+                           + "client=synthis-plugin&chrome=host&v=" KROMOSYNTH_PLUGIN_VERSION;
 
     proc_.logEvent ("navigating to " + url);
     site_->goToURL (url);
@@ -2318,7 +2387,7 @@ void KromosynthAudioProcessorEditor::showSite (bool shouldShowSite)
         // it cannot tell us what the host has drawn" -- so collapsing them
         // would lose a case, a plugin surface that draws no chrome of its own.
         const juce::String url = juce::String (KROMOSYNTH_WEB_APP_URL)
-                               + "?client=synthis-plugin&chrome=host";
+                               + "?client=synthis-plugin&chrome=host&v=" KROMOSYNTH_PLUGIN_VERSION;
 
         proc_.logEvent ("navigating to site " + url);
         site_->goToURL (url);
