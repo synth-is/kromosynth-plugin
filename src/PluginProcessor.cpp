@@ -2086,6 +2086,39 @@ float KromosynthAudioProcessor::ccTargetValue (int target) const
     return 0.0f;
 }
 
+KromosynthAudioProcessor::ControlInfo KromosynthAudioProcessor::controlInfo (int target) const
+{
+    ControlInfo c;
+    auto* p = ccTargetParam (target);
+    if (p == nullptr) return c;
+
+    if (target < kNumMacros)
+    {
+        const auto b = macroBinding (target);
+        c.bound = b.label.isNotEmpty();
+        c.label = c.bound ? b.label : "Macro " + juce::String (target + 1);
+        c.raw = b.value;
+        c.rawMin = b.minimum;
+        c.rawMax = b.maximum;
+        return c;
+    }
+
+    const auto name = ccTargetName (target);
+    c.bound = true;
+    c.label = name.substring (0, 1).toUpperCase() + name.substring (1);
+    c.unit = name == "output" ? "dB" : (name == "sustain" ? "" : "s");
+    c.raw = p->get();
+    c.rawMin = p->getNormalisableRange().start;
+    c.rawMax = p->getNormalisableRange().end;
+    return c;
+}
+
+void KromosynthAudioProcessor::setControlValue (int target, float normalised)
+{
+    if (auto* p = ccTargetParam (target))
+        p->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, normalised));
+}
+
 void KromosynthAudioProcessor::setCcLearnTarget (int target) noexcept
 {
     ccLearnTarget_.store (target >= 0 && target < kNumCcTargets ? target : -1,

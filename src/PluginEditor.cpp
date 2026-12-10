@@ -507,9 +507,27 @@ KromosynthAudioProcessorEditor::KromosynthAudioProcessorEditor (KromosynthAudioP
                 o->setProperty ("invert", m.invert);
                 o->setProperty ("smoothing", (double) m.smoothing);
                 o->setProperty ("value", (double) proc_.ccTargetValue (t));
+                const auto c = proc_.controlInfo (t);
+                o->setProperty ("label", c.label);
+                o->setProperty ("unit", c.unit);
+                o->setProperty ("bound", c.bound);
+                o->setProperty ("raw", (double) c.raw);
+                o->setProperty ("rawMin", (double) c.rawMin);
+                o->setProperty ("rawMax", (double) c.rawMax);
                 out.add (juce::var (o));
             }
             done (juce::var (out));
+        })
+        // The inline Controls slider: target by slot number or name (as
+        // setCcLearnTarget takes it), value normalised 0..1.
+        .withNativeFunction ("setControlValue",
+                             [this] (const juce::Array<juce::var>& args,
+                                     juce::WebBrowserComponent::NativeFunctionCompletion done)
+        {
+            const int t = args.size() > 1
+                        ? KromosynthAudioProcessor::ccTargetFromName (args[0].toString()) : -1;
+            if (t >= 0) proc_.setControlValue (t, (float) (double) args[1]);
+            done (t >= 0 ? juce::var ((double) proc_.controlInfo (t).raw) : juce::var (false));
         })
         .withNativeFunction ("getCcMonitor",
                              [this] (const juce::Array<juce::var>&,

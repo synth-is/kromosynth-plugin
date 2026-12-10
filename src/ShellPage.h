@@ -734,12 +734,10 @@ inline constexpr const char* kIndexHtml = R"HTML(<!DOCTYPE html>
      region. #controlsec is a direct child of <body>, so strip mode's
      `> :not(nav#chrome)` hides it along with everything else, and the
      sub-tab row stays inside nav#chrome where chromeHeight() measures it. */
-  body.controls header,
-  body.controls .toolbar,
-  body.controls #list,
-  body.controls #spectro,
-  body.controls #rendersec { display: none; }
-  body:not(.controls) #controlsec { display: none; }
+  /* (The Controls sub-tab is gone: the panel is moved under the loaded
+     instrument's row, see toggleControls, and shows only while open.) */
+  #controlsec { display: none; }
+  #controlsec.open { display: block; }
 
   /* MAPPING CONTROLS ARE STANDALONE-ONLY. In a DAW the host owns MIDI input,
      so the chip, Learn, clear, the range editor and the input monitor have
@@ -748,7 +746,7 @@ inline constexpr const char* kIndexHtml = R"HTML(<!DOCTYPE html>
      bridge reports true only in the Standalone wrapper. */
   body:not(.standalone) .sa-only { display: none; }
 
-  #controlsec { flex: 1 1 auto; overflow-y: auto; padding: 8px 18px 12px; }
+  #controlsec { margin-top: 6px; padding: 2px 0 4px; cursor: default; }
   #controlsec h2 {
     margin: 14px 4px 6px; font-size: 12px; font-weight: 600;
     text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted);
@@ -928,10 +926,6 @@ inline constexpr const char* kIndexHtml = R"HTML(<!DOCTYPE html>
   <div class="subtabs">
     <button class="sub current" data-view="instruments">Instruments</button>
     <button class="sub" data-view="sounds">Sounds<span class="badge" id="subcount"></span></button>
-    <!-- Controls (synthis-cda.3): the loaded instrument's sliders and the
-         MIDI/OSC mapping. Same row as the other two, so it sits inside
-         nav#chrome and chromeHeight() accounts for it unchanged. -->
-    <button class="sub" data-view="controls">Controls</button>
   </div>
 </nav>
 
@@ -1532,6 +1526,21 @@ function render () {
       top.appendChild(devBtn);
     }
 
+    // Every other instrument gets a "controls" toggle: its sliders, under its own
+    // row, exactly where a rack's devices open. It replaces the old Controls tab.
+    let ctlBtn = null;
+    if (e.kind !== 'wclap-rack') {
+      ctlBtn = document.createElement('button');
+      ctlBtn.className = 'devbtn ctlbtn';
+      ctlBtn.textContent = '\u25b8 controls';
+      ctlBtn.title = 'Show this instrument\'s sliders';
+      ctlBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        toggleControls(e, row, ctlBtn);
+      });
+      top.appendChild(ctlBtn);
+    }
+
     row.appendChild(top);
 
     // Omitted entirely when there is nothing to say, rather than rendered as an
@@ -1560,6 +1569,10 @@ function render () {
 
     row.addEventListener('click', function () { load(e.id); });
     list.appendChild(row);
+
+    // render() rebuilds every row, so an open controls panel is put back under
+    // the loaded instrument's new row.
+    if (ctlBtn && controlsOpenFor === e.id && e.id === currentId) attachControls(row, ctlBtn);
 
     // Loading a rack auto-expands its device lines once, so the rack's shape
     // is visible the moment it plays.
@@ -2180,10 +2193,8 @@ function refreshRenders () {
 
 function setLibraryView (view) {
   const sounds = view === 'sounds';
-  const controls = view === 'controls';
 
   document.body.classList.toggle('sounds', sounds);
-  document.body.classList.toggle('controls', controls);
 
   const subs = document.querySelectorAll('nav#chrome .subtabs .sub');
   for (let i = 0; i < subs.length; i++)
@@ -2194,7 +2205,6 @@ function setLibraryView (view) {
   if (!sounds) stopPlayback();
 
   if (sounds) refreshRenders();
-  if (controls) refreshControls();
 
   // TELLS C++, which is what makes the native list appear. On desktop the
   // editor shrinks the shell to its strip and gives the body to RenderList,
@@ -2228,12 +2238,60 @@ Array.prototype.forEach.call(
 // controls have nothing to act on. The sliders themselves stay and read the
 // values the host moves.
 
+// The panel is ONE element (#controlsec) that moves under whichever row is
+// open. Only the loaded instrument has live controls (the macro slots belong
+// to what is loaded), so opening another entry loads it first; render() puts
+// the panel back after the load re-renders the list.
+const ctlSec = document.getElementById('controlsec');
+let controlsOpenFor = null;
+
+function attachControls (row, btn) {
+  row.appendChild(ctlSec);
+  ctlSec.classList.add('open');
+  if (!ctlSec.dataset.wired) {
+    ctlSec.dataset.wired = '1';
+    // Nothing inside the panel may fall through to the row's "load me" click.
+    ctlSec.addEventListener('click', function (ev) { ev.stopPropagation(); });
+  }
+  btn.textContent = '\u25be controls';
+  refreshControls();
+}
+
+function detachControls (btn) {
+  ctlSec.classList.remove('open');
+  if (btn) btn.textContent = '\u25b8 controls';
+}
+
+function toggleControls (e, row, btn) {
+  if (controlsOpenFor === e.id && e.id === currentId) {
+    controlsOpenFor = null;
+    detachControls(btn);
+    return;
+  }
+  controlsOpenFor = e.id;
+  if (e.id === currentId) { attachControls(row, btn); return; }
+  load(e.id);   // its render() opens the panel under the new row
+}
+
 const CC_POLL_MS = 75;    // ~13x/s, inside the specified 10..20 times a second
 const ENV_TARGET_NAMES = ['attack', 'decay', 'sustain', 'release', 'output'];
 
 let ccRows = [];          // the last getCcMappings payload
 let ccRowEls = new Map(); // target -> the row's elements
 let learnTarget = -1;
+let draggingTarget = -1;  // a slider being dragged is not overwritten by the poll
+
+// The value in the target's own units: "0.350 s", "-9.0 dB", or a macro's own range.
+function controlText (m, x01) {
+  if (typeof m.rawMin !== 'number' || typeof m.rawMax !== 'number') return x01.toFixed(3);
+  let raw = m.rawMin + x01 * (m.rawMax - m.rawMin);
+  // attack..release are skewed, so a straight line from the normalised slider
+  // would be wrong: trust the native value when the slider has not moved.
+  if (m.target >= 16 && typeof m.raw === 'number') raw = m.raw;
+  const a = Math.abs(raw);
+  const t = raw.toFixed(a < 1 ? 3 : (a < 100 ? 2 : 1));
+  return m.unit ? t + ' ' + m.unit : t;
+}
 let standaloneBridge = false;
 
 // The native bridge resolves a target from a NAME (ccTargetFromName,
@@ -2292,8 +2350,8 @@ function buildControlRow (m) {
 
   const name = document.createElement('span');
   name.className = 'cname';
-  name.textContent = m.name;
-  name.title = m.name;
+  name.textContent = m.label || m.name;
+  name.title = m.label || m.name;
 
   // The slider is a live read-out of the value in the target's own
   // (normalised) units, not a control: no native setter exists for it, so
@@ -2305,8 +2363,18 @@ function buildControlRow (m) {
   slider.min = '0';
   slider.max = '1';
   slider.step = '0.001';
-  slider.disabled = true;
-  slider.title = 'Live value; move it with MIDI, OSC or the host';
+  slider.addEventListener('pointerdown', function () { draggingTarget = m.target; });
+  const release = function () { draggingTarget = -1; };
+  slider.addEventListener('pointerup', release);
+  slider.addEventListener('pointercancel', release);
+  slider.addEventListener('input', function () {
+    const x = parseFloat(slider.value);
+    call('setControlValue', ccTargetArg(m), x).then(function (raw) {
+      const r = ccRows.find(function (q) { return q.target === m.target; });
+      if (r && typeof raw === 'number') val.textContent = controlText(Object.assign({}, r, { raw: raw }), x);
+    }).catch(function () {});
+  });
+  slider.title = 'Drag to change; MIDI, OSC and the host move it too';
 
   const val = document.createElement('span');
   val.className = 'cval';
@@ -2405,8 +2473,8 @@ function buildControlRow (m) {
 function updateControls (rows) {
   ccRows = rows;
 
-  const list = document.getElementById('cclist');
-  const envList = document.getElementById('envlist');
+  const list = ctlSec.querySelector('#cclist');
+  const envList = ctlSec.querySelector('#envlist');
   if (!list || !envList) return;
 
   const seen = new Set();
@@ -2423,11 +2491,21 @@ function updateControls (rows) {
       (isEnv ? envList : list).appendChild(els.row);
     }
 
-    // The live value: slider and readout always follow the polled native
-    // value (the slider is disabled, so nothing can hold it back).
+    // An unbound macro slot has nothing to control: hide it. A bound one
+    // takes the instrument's own slider name (it changes when another
+    // instrument loads, so it is set on every poll, not only at build time).
+    els.row.style.display = m.bound === false ? 'none' : '';
+    const nm = els.row.querySelector('.cname');
+    const shown = m.label || m.name;
+    if (nm && nm.textContent !== shown) { nm.textContent = shown; nm.title = shown; }
+
+    // The live value: slider and readout follow the polled native value,
+    // except the one under the user's finger.
     const v = typeof m.value === 'number' ? m.value : 0;
-    els.slider.value = String(v);
-    els.val.textContent = v.toFixed(3);
+    if (draggingTarget !== m.target) {
+      els.slider.value = String(v);
+      els.val.textContent = controlText(m, v);
+    }
 
     const chip = chipText(m);
     els.chip.textContent = chip || 'unmapped';
@@ -2457,7 +2535,7 @@ function updateControls (rows) {
 
   // The empty state: nothing mapped yet (or no bridge at all) is exactly when
   // a first-time user needs the one sentence about what Learn does.
-  const empty = document.getElementById('controlsempty');
+  const empty = ctlSec.querySelector('#controlsempty');
   if (empty) {
     const anyMapped = rows.some(function (r) { return r && r.mapped; });
     empty.style.display = (rows.length && anyMapped) ? 'none' : '';
@@ -2476,13 +2554,13 @@ async function pollControls () {
   if (!backend) return;
   // Only while the Controls view is on screen: the poll exists so host or
   // OSC changes show, and nobody is reading another view.
-  if (!document.body.classList.contains('controls')) return;
+  if (!ctlSec.classList.contains('open') || !ctlSec.isConnected) return;
   try {
     const rows = await call('getCcMappings');
     if (Array.isArray(rows)) updateControls(rows);
 
     const mon = await call('getCcMonitor');
-    const line = document.getElementById('ccmonitor');
+    const line = ctlSec.querySelector('#ccmonitor');
     if (line) line.textContent = monitorText(Array.isArray(mon) && mon.length ? mon[0] : null);
   } catch (e) { /* editor closing */ }
 }
@@ -2500,7 +2578,7 @@ async function pollOscLine () {
     if (!standaloneBridge) return;
 
     const ips = await call('getLocalIpAddresses');
-    const line = document.getElementById('oscline');
+    const line = ctlSec.querySelector('#oscline');
     if (!line) return;
     const addr = Array.isArray(ips) && ips.length ? ips.join(', ') : 'no address found';
     line.textContent = 'OSC port ' + (st.port !== undefined ? st.port : '?')

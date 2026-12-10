@@ -215,6 +215,19 @@ public:
     /** The target parameter's current normalised value (0..1). */
     float ccTargetValue (int target) const;
 
+    /** What the inline Controls rows show for a target: the instrument's own
+        slider name for a bound macro, the plain name for attack..output, and the
+        value in the target's own units. Message thread. */
+    struct ControlInfo
+    {
+        juce::String label, unit;
+        bool bound = false;          // false: an unbound macro slot, which the UI hides
+        float raw = 0.0f, rawMin = 0.0f, rawMax = 1.0f;
+    };
+    ControlInfo controlInfo (int target) const;
+    /** Move a target from the UI: normalised 0..1, as the host would. Message thread. */
+    void setControlValue (int target, float normalised);
+
     // ── OSC receiver (synthis-cda.2) ─────────────────────────────────────
     //
     // STANDALONE ONLY: the receiver is created in the constructor only when
